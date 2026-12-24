@@ -16,6 +16,7 @@ from app.core.database import create_session_factory
 from app.core.security import create_access_token, hash_password_async
 from app.main import create_app
 from app.models.order import Order
+from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.user import User, UserRole
 
 
@@ -55,7 +56,19 @@ def test_email_prefix() -> str:
 
 
 @pytest.fixture
-def db_settings() -> Settings:
+def test_event_prefix() -> str:
+    """Return a unique provider event ID prefix used to clean up webhook test rows."""
+    return f"tl-evt-{uuid4().hex[:12]}"
+
+
+@pytest.fixture
+def webhook_secret() -> str:
+    """Generate an ephemeral per-test webhook signing secret (never hardcoded)."""
+    return f"whsec_test_{secrets.token_urlsafe(24)}"
+
+
+@pytest.fixture
+def db_settings(webhook_secret: str) -> Settings:
     """Build isolated Settings backed by the configured local PostgreSQL URL."""
     base = get_settings()
     if base.database_url is None:
@@ -70,6 +83,8 @@ def db_settings() -> Settings:
         jwt_secret_key=secrets.token_urlsafe(48),
         jwt_access_token_expire_minutes=60,
         jwt_issuer="tomato-live-test",
+        payment_webhook_secret=webhook_secret,
+        payment_webhook_tolerance_seconds=300,
     )
 
 
@@ -77,6 +92,7 @@ def db_settings() -> Settings:
 async def db_engine(
     db_settings: Settings,
     test_email_prefix: str,
+    test_event_prefix: str,
 ) -> AsyncIterator[AsyncEngine]:
     """Create a NullPool async engine per test and clean up test-created rows on teardown."""
     engine = create_async_engine(
@@ -90,17 +106,36 @@ async def db_engine(
         async with session_factory() as session:
             user_ids_stmt = select(User.id).where(User.email.like(f"{test_email_prefix}%"))
             user_ids = list((await session.execute(user_ids_stmt)).scalars().all())
+            order_ids: list[UUID] = []
             if user_ids:
+                order_ids_stmt = select(Order.id).where(
+                    or_(
+                        Order.customer_id.in_(user_ids),
+                        Order.restaurant_id.in_(user_ids),
+                    )
+                )
+                order_ids = list((await session.execute(order_ids_stmt)).scalars().all())
+
+            if order_ids:
                 await session.execute(
-                    delete(Order).where(
+                    delete(PaymentWebhookEvent).where(
                         or_(
-                            Order.customer_id.in_(user_ids),
-                            Order.restaurant_id.in_(user_ids),
+                            PaymentWebhookEvent.order_id.in_(order_ids),
+                            PaymentWebhookEvent.provider_event_id.like(f"{test_event_prefix}%"),
                         )
                     )
                 )
+                await session.execute(delete(Order).where(Order.id.in_(order_ids)))
+            else:
+                await session.execute(
+                    delete(PaymentWebhookEvent).where(
+                        PaymentWebhookEvent.provider_event_id.like(f"{test_event_prefix}%")
+                    )
+                )
+
+            if user_ids:
                 await session.execute(delete(User).where(User.id.in_(user_ids)))
-                await session.commit()
+            await session.commit()
         await engine.dispose()
 
 

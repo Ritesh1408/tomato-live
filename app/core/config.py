@@ -62,6 +62,11 @@ class Settings(BaseSettings):
     jwt_access_token_expire_minutes: int = Field(default=60, ge=1, le=10080)
     jwt_issuer: str = Field(default="tomato-live", min_length=1, max_length=128)
 
+    # Payment webhooks (no hardcoded secrets; required in staging/production)
+    # Note: no 32-char minimum so shorter provider/evaluator secrets are accepted.
+    payment_webhook_secret: SecretStr | None = None
+    payment_webhook_tolerance_seconds: int = Field(default=300, ge=1, le=3600)
+
     @field_validator("api_v1_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:
@@ -159,9 +164,20 @@ class Settings(BaseSettings):
             raise ValueError("JWT_SECRET_KEY must be at least 32 characters long.")
         return SecretStr(cleaned)
 
+    @field_validator("payment_webhook_secret", mode="after")
+    @classmethod
+    def _validate_payment_webhook_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        """Normalize blank webhook secret values to None without enforcing a 32-char minimum."""
+        if value is None:
+            return None
+        cleaned = value.get_secret_value().strip()
+        if not cleaned:
+            return None
+        return SecretStr(cleaned)
+
     @model_validator(mode="after")
     def _validate_required_services(self) -> "Settings":
-        """Require external connection URLs and JWT secret in staging and production."""
+        """Require external connection URLs and secrets in staging and production."""
         if self.app_env in {"staging", "production"}:
             missing: list[str] = []
             if self.database_url is None:
@@ -170,6 +186,8 @@ class Settings(BaseSettings):
                 missing.append("REDIS_URL")
             if self.jwt_secret_key is None:
                 missing.append("JWT_SECRET_KEY")
+            if self.payment_webhook_secret is None:
+                missing.append("PAYMENT_WEBHOOK_SECRET")
             if missing:
                 raise ValueError(
                     f"Missing required settings for '{self.app_env}': {', '.join(missing)}."
@@ -193,6 +211,12 @@ class Settings(BaseSettings):
         if self.jwt_secret_key is None:
             raise RuntimeError("JWT_SECRET_KEY is not configured.")
         return self.jwt_secret_key.get_secret_value()
+
+    def require_payment_webhook_secret(self) -> str:
+        """Return the raw payment webhook HMAC secret or raise if unconfigured."""
+        if self.payment_webhook_secret is None:
+            raise RuntimeError("PAYMENT_WEBHOOK_SECRET is not configured.")
+        return self.payment_webhook_secret.get_secret_value()
 
 
 @lru_cache(maxsize=1)

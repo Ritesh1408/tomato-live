@@ -12,10 +12,14 @@ from app.api.errors import ForbiddenError, ServiceUnavailableError, Unauthorized
 from app.core.config import Settings
 from app.models.user import User, UserRole
 from app.repositories.order_repository import OrderRepository
+from app.repositories.payment_webhook_event_repository import (
+    PaymentWebhookEventRepository,
+)
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
 from app.services.health_service import HealthService
 from app.services.order_service import OrderService
+from app.services.payment_service import PaymentService
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -97,6 +101,31 @@ def get_order_service(
 ) -> OrderService:
     """Provide a request-scoped OrderService."""
     return OrderService(session=session, orders=orders, users=users)
+
+
+def get_payment_webhook_event_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> PaymentWebhookEventRepository:
+    """Provide a request-scoped PaymentWebhookEventRepository."""
+    return PaymentWebhookEventRepository(session)
+
+
+def get_payment_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orders: Annotated[OrderRepository, Depends(get_order_repository)],
+    events: Annotated[
+        PaymentWebhookEventRepository,
+        Depends(get_payment_webhook_event_repository),
+    ],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> PaymentService:
+    """Provide a request-scoped PaymentService."""
+    return PaymentService(
+        session=session,
+        orders=orders,
+        events=events,
+        settings=settings,
+    )
 
 
 async def get_current_user(

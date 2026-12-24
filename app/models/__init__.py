@@ -6,6 +6,7 @@ through `Base.metadata`.
 
 from app.models.base import Base, TimestampMixin
 from app.models.order import Order, OrderStatus, PaymentStatus
+from app.models.payment_webhook_event import PaymentWebhookEvent, WebhookEventOutcome
 from app.models.user import User, UserRole
 
 __all__ = [
@@ -13,7 +14,9 @@ __all__ = [
     "Order",
     "OrderStatus",
     "PaymentStatus",
+    "PaymentWebhookEvent",
     "TimestampMixin",
     "User",
     "UserRole",
+    "WebhookEventOutcome",
 ]

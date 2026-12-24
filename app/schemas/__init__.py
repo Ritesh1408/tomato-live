@@ -4,6 +4,11 @@ from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse, UserR
 from app.schemas.common import ErrorBody, ErrorDetail, ErrorResponse
 from app.schemas.health import DependencyHealth, LivenessResponse, ReadinessResponse
 from app.schemas.order import CreateOrderRequest, OrderResponse, UpdateOrderStatusRequest
+from app.schemas.payment import (
+    PaymentSucceededData,
+    PaymentWebhookPayload,
+    PaymentWebhookResponse,
+)
 
 __all__ = [
     "CreateOrderRequest",
@@ -14,6 +19,9 @@ __all__ = [
     "LivenessResponse",
     "LoginRequest",
     "OrderResponse",
+    "PaymentSucceededData",
+    "PaymentWebhookPayload",
+    "PaymentWebhookResponse",
     "ReadinessResponse",
     "RegisterRequest",
     "TokenResponse",
