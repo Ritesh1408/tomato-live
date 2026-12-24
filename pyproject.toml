@@ -1,0 +1,14 @@
+[project]
+name = "tomato-live"
+version = "0.1.0"
+description = "Backend-only food delivery dispatch and live tracking system."
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers"
+filterwarnings = [
+    "error::DeprecationWarning:app.*",
+]
