@@ -2,7 +2,13 @@
 
 from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse, UserResponse
 from app.schemas.common import ErrorBody, ErrorDetail, ErrorResponse
-from app.schemas.dispatch import AcceptOfferResponse, RiderOfferResponse
+from app.schemas.dispatch import (
+    AcceptOfferResponse,
+    RiderOfferListResponse,
+    RiderOfferResponse,
+    RiderOfferSummary,
+)
+from app.schemas.eval import EvalActorsRequest, EvalActorsResponse
 from app.schemas.health import DependencyHealth, LivenessResponse, ReadinessResponse
 from app.schemas.order import CreateOrderRequest, OrderResponse, UpdateOrderStatusRequest
 from app.schemas.payment import (
@@ -41,6 +47,8 @@ __all__ = [
     "ErrorBody",
     "ErrorDetail",
     "ErrorResponse",
+    "EvalActorsRequest",
+    "EvalActorsResponse",
     "LivenessResponse",
     "LoginRequest",
     "OrderResponse",
@@ -53,7 +61,9 @@ __all__ = [
     "RiderAvailabilityStatus",
     "RiderCoordinates",
     "RiderLocationResponse",
+    "RiderOfferListResponse",
     "RiderOfferResponse",
+    "RiderOfferSummary",
     "SupportChatRequest",
     "SupportChatResponse",
     "SupportToolSource",

@@ -165,12 +165,45 @@ class OfferRepository:
         result = await self._session.execute(stmt)
         return set(result.scalars().all())
 
-    async def list_for_rider(self, rider_id: UUID) -> list[RiderOffer]:
-        """Return all offers for one rider ordered newest first."""
+    async def count_pending_offers_by_riders(
+        self,
+        rider_ids: list[UUID],
+        *,
+        now: datetime,
+    ) -> dict[UUID, int]:
+        """Batch-count unexpired PENDING offers per rider for fair load-aware selection."""
+        if not rider_ids:
+            return {}
+        stmt = (
+            select(RiderOffer.rider_id, func.count(RiderOffer.id))
+            .where(
+                RiderOffer.rider_id.in_(rider_ids),
+                RiderOffer.status == OfferStatus.PENDING,
+                RiderOffer.expires_at > now,
+            )
+            .group_by(RiderOffer.rider_id)
+        )
+        result = await self._session.execute(stmt)
+        return {
+            rider_id: int(count)
+            for rider_id, count in result.all()
+            if rider_id is not None
+        }
+
+    async def list_for_rider(
+        self,
+        rider_id: UUID,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[RiderOffer]:
+        """Return bounded offers for one rider ordered newest first."""
         stmt = (
             select(RiderOffer)
             .where(RiderOffer.rider_id == rider_id)
             .order_by(RiderOffer.created_at.desc())
+            .offset(max(0, offset))
+            .limit(max(1, min(limit, 200)))
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())

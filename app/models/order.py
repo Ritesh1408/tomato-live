@@ -78,6 +78,15 @@ class Order(TimestampMixin, Base):
             name="idempotency_key_not_blank",
         ),
         Index("ix_orders_created_at", "created_at"),
+        Index("ix_orders_customer_created_at", "customer_id", "created_at"),
+        Index(
+            "ix_orders_restaurant_ready_unassigned",
+            "restaurant_id",
+            "id",
+            postgresql_where=text(
+                "status = 'READY' AND payment_status = 'PAID' AND assigned_rider_id IS NULL"
+            ),
+        ),
         Index(
             "ix_orders_active_rider_assignments",
             "assigned_rider_id",

@@ -271,10 +271,19 @@ class OrderService:
             OrderStatus.DELIVERED,
         } and self._dispatch_jobs is not None:
             job = await self._dispatch_jobs.get_by_order_id_for_update(captured_order_id)
-            if job is not None and job.status in {
-                DispatchJobStatus.PENDING,
-                DispatchJobStatus.AWAITING_OFFER,
-            }:
+            cancellable_job_statuses = (
+                {
+                    DispatchJobStatus.PENDING,
+                    DispatchJobStatus.AWAITING_OFFER,
+                    DispatchJobStatus.MISSING_RESTAURANT_LOCATION,
+                }
+                if payload.status == OrderStatus.CANCELLED
+                else {
+                    DispatchJobStatus.PENDING,
+                    DispatchJobStatus.AWAITING_OFFER,
+                }
+            )
+            if job is not None and job.status in cancellable_job_statuses:
                 db_now = await self._dispatch_jobs.db_now()
                 if self._offers is not None:
                     await self._offers.cancel_pending_offers_for_order(

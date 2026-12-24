@@ -10,7 +10,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.api.errors import ForbiddenError, ServiceUnavailableError, UnauthorizedError
+from app.api.errors import (
+    ForbiddenError,
+    NotFoundError,
+    ServiceUnavailableError,
+    UnauthorizedError,
+)
 from app.core.config import Settings
 from app.integrations.llm_provider import LLMProvider, create_llm_provider
 from app.models.user import User, UserRole
@@ -30,6 +35,7 @@ from app.services.auth_service import AuthService
 from app.services.delay_classifier import DelayClassifier, DelayClassifierConfig
 from app.services.dispatch_service import DispatchService
 from app.services.eta_service import EtaService
+from app.services.eval_service import EvalService
 from app.services.health_service import HealthService
 from app.services.order_service import OrderService
 from app.services.payment_service import PaymentService
@@ -164,7 +170,11 @@ def get_dispatch_queue(
 ) -> DispatchQueue:
     """Provide a DispatchQueue bound to the shared app Redis client."""
     client: Redis | None = request.app.state.redis_client
-    return DispatchQueue(client, key_prefix=settings.redis_key_prefix)
+    return DispatchQueue(
+        client,
+        key_prefix=settings.redis_key_prefix,
+        stream_maxlen=settings.dispatch_stream_maxlen,
+    )
 
 
 def get_eta_service(
@@ -513,6 +523,30 @@ async def get_stream_auth_for_roles(
             credentials.credentials
         )
         return StreamAuthContext(user=user, expires_at=expires_at)
+
+
+def require_eval_actors_enabled(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> None:
+    """Reject `/api/eval/actors` before acquiring a DB session when disabled."""
+    if not settings.eval_actors_enabled:
+        raise NotFoundError(
+            message="Evaluator actor provisioning is disabled.",
+            code="EVAL_ACTORS_DISABLED",
+        )
+
+
+def get_eval_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> EvalService:
+    """Provide a request-scoped EvalService."""
+    return EvalService(
+        session=session,
+        locations=locations,
+        settings=settings,
+    )
 
 
 def require_stream_auth_roles(*allowed_roles: UserRole) -> Callable[..., Awaitable[StreamAuthContext]]:

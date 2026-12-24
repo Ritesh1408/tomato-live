@@ -10,6 +10,7 @@ from redis.exceptions import ResponseError
 logger = logging.getLogger(__name__)
 
 _DEFAULT_GROUP = "dispatch-workers"
+_DEFAULT_STREAM_MAXLEN = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,10 +31,12 @@ class DispatchQueue:
         *,
         key_prefix: str = "tomato",
         group_name: str = _DEFAULT_GROUP,
+        stream_maxlen: int = _DEFAULT_STREAM_MAXLEN,
     ) -> None:
         self._redis = redis_client
         self._prefix = key_prefix.strip().rstrip(":")
         self._group_name = group_name
+        self._stream_maxlen = max(100, stream_maxlen)
 
     @property
     def stream_key(self) -> str:
@@ -66,7 +69,7 @@ class DispatchQueue:
                 raise
 
     async def publish(self, *, dispatch_job_id: UUID, order_id: UUID) -> str:
-        """Append a dispatch notification message to the Redis Stream."""
+        """Append a dispatch notification message to the bounded Redis Stream."""
         if self._redis is None:
             raise RuntimeError("Redis client is not configured.")
         message_id = await self._redis.xadd(
@@ -75,6 +78,8 @@ class DispatchQueue:
                 "dispatch_job_id": str(dispatch_job_id),
                 "order_id": str(order_id),
             },
+            maxlen=self._stream_maxlen,
+            approximate=True,
         )
         return str(message_id)
 

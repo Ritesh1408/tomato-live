@@ -183,9 +183,13 @@ class DispatchService:
 
         offered_rider_ids = await self._offers.list_offered_rider_ids_for_order(order_id)
         selected = None
+        selected_rank: tuple[int, float, str] | None = None
+        fallback_selected = None
+        fallback_rank: tuple[int, float, str] | None = None
 
-        # Iteratively expand Redis 5.0 GEORADIUS rings until an eligible rider is found
-        # or all candidates within dispatch_radius_km (up to bounded cap) are exhausted.
+        # Iteratively expand Redis 5.0 GEORADIUS rings until an eligible rider with
+        # unoffered remaining capacity is found (or all candidates within dispatch_radius_km
+        # are exhausted, falling back to an eligible rider with pending offers if needed).
         try:
             async for batch in self._locations.iter_nearby_fresh_rider_batches(
                 lat=origin_lat,
@@ -204,8 +208,13 @@ class DispatchService:
                 profiles = await self._riders.get_available_active_profiles(remaining_ids)
                 if not profiles:
                     continue
+                profile_ids = list(profiles.keys())
                 active_counts = await self._orders.count_active_assignments_by_riders(
-                    list(profiles.keys())
+                    profile_ids
+                )
+                pending_counts = await self._offers.count_pending_offers_by_riders(
+                    profile_ids,
+                    now=db_now,
                 )
 
                 for candidate in batch:
@@ -214,10 +223,18 @@ class DispatchService:
                     profile = profiles.get(candidate.rider_id)
                     if profile is None:
                         continue
-                    if active_counts.get(candidate.rider_id, 0) >= profile.capacity:
+                    active_count = active_counts.get(candidate.rider_id, 0)
+                    if active_count >= profile.capacity:
                         continue
-                    selected = candidate
-                    break
+                    total_load = active_count + pending_counts.get(candidate.rider_id, 0)
+                    rank = (total_load, candidate.distance_km, str(candidate.rider_id))
+                    if total_load < profile.capacity:
+                        if selected_rank is None or rank < selected_rank:
+                            selected = candidate
+                            selected_rank = rank
+                    elif fallback_rank is None or rank < fallback_rank:
+                        fallback_selected = candidate
+                        fallback_rank = rank
                 if selected is not None:
                     break
         except (RedisError, OSError, TimeoutError) as exc:
@@ -231,6 +248,9 @@ class DispatchService:
                 db_now=db_now,
                 reason="LOCATION_STORE_UNAVAILABLE",
             )
+
+        if selected is None:
+            selected = fallback_selected
 
         if selected is None:
             return await self._schedule_retry_or_fail(
@@ -385,8 +405,10 @@ class DispatchService:
         *,
         rider_id: UUID,
         actor: User,
+        limit: int = 100,
+        offset: int = 0,
     ) -> list[RiderOfferResponse]:
-        """Return offers for `rider_id` enforcing self-or-ADMIN authorization."""
+        """Return bounded offers for `rider_id` enforcing self-or-ADMIN authorization."""
         if actor.role == UserRole.RIDER and actor.id != rider_id:
             raise ForbiddenError(
                 message="You cannot view another rider's offers.",
@@ -398,7 +420,11 @@ class DispatchService:
                 code="INSUFFICIENT_ROLE",
             )
 
-        rows = await self._offers.list_for_rider(rider_id)
+        rows = await self._offers.list_for_rider(
+            rider_id,
+            limit=limit,
+            offset=offset,
+        )
         await self._session.commit()
         return [RiderOfferResponse.from_model(offer) for offer in rows]
 

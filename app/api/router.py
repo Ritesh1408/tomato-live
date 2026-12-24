@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends
 
-from app.api import auth, orders, payments, restaurants, riders, support
+from app.api import auth, eval as eval_api, orders, payments, restaurants, riders, support
 from app.api.deps import get_health_service
 from app.api.v1.router import v1_router
 from app.schemas.health import LivenessResponse
@@ -29,6 +29,7 @@ def build_api_router(api_v1_prefix: str) -> APIRouter:
         return health_service.get_liveness()
 
     root_router.include_router(auth.router)
+    root_router.include_router(eval_api.router)
     root_router.include_router(orders.router)
     root_router.include_router(payments.router)
     root_router.include_router(restaurants.router)

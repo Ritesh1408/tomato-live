@@ -269,9 +269,11 @@ class SupportToolExecutor:
         if self._actor.role == UserRole.ADMIN:
             return [], None, False
         rows = await self._orders.list_recent_for_customer(self._actor.id, limit=args.limit)
+        restaurant_ids = list({order.restaurant_id for order in rows})
+        restaurants_by_id = await self._users.get_by_ids(restaurant_ids)
         summaries: list[CustomerOrderSummary] = []
         for order in rows:
-            restaurant = await self._users.get_by_id(order.restaurant_id)
+            restaurant = restaurants_by_id.get(order.restaurant_id)
             summaries.append(
                 CustomerOrderSummary(
                     order_id=order.id,

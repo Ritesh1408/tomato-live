@@ -85,6 +85,24 @@ class RiderLocationRepository:
         """Return True when a Redis client is attached."""
         return self._redis is not None
 
+    async def ping(self) -> None:
+        """Verify Redis connectivity before committing dependent provisioning work."""
+        if self._redis is None:
+            raise RuntimeError("Redis client is not configured.")
+        await self._redis.ping()
+
+    async def remove_rider_locations(self, rider_ids: list[UUID]) -> None:
+        """Remove GEO, last-seen, and metadata keys strictly for the given `rider_ids`."""
+        if self._redis is None or not rider_ids:
+            return
+        async with self._redis.pipeline(transaction=False) as pipe:
+            for rider_id in rider_ids:
+                member = str(rider_id)
+                pipe.zrem(self.locations_key, member)
+                pipe.zrem(self.last_seen_key, member)
+                pipe.delete(self.meta_key(rider_id))
+            await pipe.execute()
+
     @property
     def locations_key(self) -> str:
         """Return the Redis GEO sorted-set key holding rider coordinates."""

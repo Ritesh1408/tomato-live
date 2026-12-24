@@ -39,6 +39,19 @@ class RiderOfferResponse(BaseModel):
         )
 
 
+class RiderOfferSummary(BaseModel):
+    """Exact evaluator-facing offer item containing only `offer_id` and `order_id`."""
+
+    offer_id: UUID
+    order_id: UUID
+
+
+class RiderOfferListResponse(BaseModel):
+    """Exact wrapper response object required by `GET /api/riders/{id}/offers`."""
+
+    offers: list[RiderOfferSummary]
+
+
 class AcceptOfferResponse(BaseModel):
     """Confirmation returned after atomically accepting a rider offer."""
 

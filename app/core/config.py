@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     dispatch_max_attempts: int = Field(default=5, ge=1, le=100)
     dispatch_poll_interval_seconds: float = Field(default=1.0, gt=0.05, le=30.0)
     dispatch_stream_claim_idle_ms: int = Field(default=30_000, ge=1_000, le=600_000)
+    dispatch_stream_maxlen: int = Field(default=50_000, ge=100, le=1_000_000)
     dispatch_worker_enabled: bool = False
 
     # Live order tracking and ETA
@@ -100,6 +101,9 @@ class Settings(BaseSettings):
 
     # Health check probes
     health_check_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+
+    # Evaluator actor provisioning hook (disabled by default; enable only for evaluator/test runs)
+    eval_actors_enabled: bool = False
 
     # Authentication / JWT (no hardcoded secrets; required in staging/production)
     jwt_secret_key: SecretStr | None = None

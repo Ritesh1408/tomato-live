@@ -626,10 +626,10 @@ async def test_missing_location_orders_requeued_atomically_when_coordinates_conf
         headers=auth_headers(rider.id, rider.role),
     )
     assert offers_res.status_code == 200
-    offers = offers_res.json()
+    offers = offers_res.json()["offers"]
     assert len(offers) == 1
+    assert set(offers[0].keys()) == {"offer_id", "order_id"}
     assert offers[0]["order_id"] == str(eligible_order_id)
-    assert offers[0]["status"] == "PENDING"
 
     # 5. Repeated location updates do not create duplicate dispatch jobs or offers.
     queue = DispatchQueue(db_redis_client, key_prefix=db_settings.redis_key_prefix)

@@ -20,6 +20,14 @@ class UserRepository:
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def get_by_ids(self, user_ids: list[UUID]) -> dict[UUID, User]:
+        """Batch-fetch users by primary key UUIDs keyed by `id`."""
+        if not user_ids:
+            return {}
+        stmt = select(User).where(User.id.in_(user_ids))
+        result = await self._session.execute(stmt)
+        return {user.id: user for user in result.scalars().all()}
+
     async def get_by_email(self, email: str) -> User | None:
         """Fetch a user by normalized lowercase email address."""
         stmt = select(User).where(User.email == email)

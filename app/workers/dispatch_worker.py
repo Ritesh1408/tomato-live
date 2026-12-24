@@ -44,7 +44,11 @@ class DispatchWorker:
         self._redis = redis_client
         self._settings = settings
         self._consumer_name = consumer_name or f"worker-{os.getpid()}-{uuid4().hex[:8]}"
-        self._queue = DispatchQueue(redis_client, key_prefix=settings.redis_key_prefix)
+        self._queue = DispatchQueue(
+            redis_client,
+            key_prefix=settings.redis_key_prefix,
+            stream_maxlen=settings.dispatch_stream_maxlen,
+        )
         self._locations = RiderLocationRepository(
             redis_client,
             key_prefix=settings.redis_key_prefix,

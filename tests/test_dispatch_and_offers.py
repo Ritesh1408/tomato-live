@@ -251,16 +251,18 @@ async def test_ready_paid_order_dispatch_selects_nearest_eligible_rider(
         headers=auth_headers(eligible_near.id, eligible_near.role),
     )
     assert offers_res.status_code == 200
-    offers = offers_res.json()
+    body = offers_res.json()
+    assert isinstance(body, dict) and set(body.keys()) == {"offers"}
+    offers = body["offers"]
     assert len(offers) == 1
     offer = offers[0]
+    assert set(offer.keys()) == {"offer_id", "order_id"}
     assert offer["order_id"] == str(order_id)
-    assert offer["status"] == "PENDING"
-    assert "delivery_address" not in offer
-    assert "customer_id" not in offer
-    created_at = datetime.fromisoformat(offer["created_at"].replace("Z", "+00:00"))
-    expires_at = datetime.fromisoformat(offer["expires_at"].replace("Z", "+00:00"))
-    assert 29.0 <= (expires_at - created_at).total_seconds() <= 31.0
+    async with db_session_factory() as session:
+        stored_offer = await OfferRepository(session).get_by_id(UUID(offer["offer_id"]))
+        assert stored_offer is not None
+        assert stored_offer.status == OfferStatus.PENDING
+        assert 29.0 <= (stored_offer.expires_at - stored_offer.created_at).total_seconds() <= 31.0
 
     # Unpaid order is never dispatched.
     unpaid_res = await db_client.post(
@@ -334,7 +336,7 @@ async def test_offer_auth_expiry_rejection_next_candidate_and_acceptance_lifecyc
             f"/api/riders/{rider1.id}/offers",
             headers=auth_headers(rider1.id, rider1.role),
         )
-    ).json()
+    ).json()["offers"]
     offer1_id = UUID(r1_offers[0]["offer_id"])
 
     # Auth/RBAC checks on GET offers and POST accept.
@@ -393,7 +395,7 @@ async def test_offer_auth_expiry_rejection_next_candidate_and_acceptance_lifecyc
             f"/api/riders/{rider2.id}/offers",
             headers=auth_headers(rider2.id, rider2.role),
         )
-    ).json()
+    ).json()["offers"]
     assert len(r2_offers) == 1
     offer2_id = UUID(r2_offers[0]["offer_id"])
 
@@ -441,7 +443,7 @@ async def test_offer_auth_expiry_rejection_next_candidate_and_acceptance_lifecyc
             f"/api/riders/{rider3.id}/offers",
             headers=auth_headers(rider3.id, rider3.role),
         )
-    ).json()
+    ).json()["offers"]
     offer3_id = UUID(r3_offers[0]["offer_id"])
 
     # Unavailable rider cannot accept even after receiving an offer.
@@ -548,7 +550,7 @@ async def test_cancelled_order_cancels_offer_and_job(
             f"/api/riders/{rider.id}/offers",
             headers=auth_headers(rider.id, rider.role),
         )
-    ).json()
+    ).json()["offers"]
     offer_id = UUID(offers[0]["offer_id"])
 
     cancel_res = await db_client.post(
@@ -660,8 +662,8 @@ async def test_concurrency_constraints_capacity_expiry_and_outbox_recovery(
             f"/api/riders/{rider_a.id}/offers",
             headers=auth_headers(rider_a.id, rider_a.role),
         )
-    ).json()
-    pending_ids = [o["offer_id"] for o in a_offers if o["status"] == "PENDING"]
+    ).json()["offers"]
+    pending_ids = [o["offer_id"] for o in a_offers]
     assert len(pending_ids) == 3
 
     acc_responses = await asyncio.gather(

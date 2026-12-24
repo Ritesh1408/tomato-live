@@ -3,12 +3,16 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import get_dispatch_service, get_rider_service, require_roles
 from app.api.errors import default_error_responses
 from app.models.user import User, UserRole
-from app.schemas.dispatch import AcceptOfferResponse, RiderOfferResponse
+from app.schemas.dispatch import (
+    AcceptOfferResponse,
+    RiderOfferListResponse,
+    RiderOfferSummary,
+)
 from app.schemas.rider import RiderLocationResponse, UpdateRiderLocationRequest
 from app.services.dispatch_service import DispatchService
 from app.services.rider_service import RiderService
@@ -47,24 +51,35 @@ async def update_rider_location(
 
 @router.get(
     "/{id}/offers",
-    response_model=list[RiderOfferResponse],
+    response_model=RiderOfferListResponse,
     responses=default_error_responses(401, 403, 422),
     summary="List rider delivery offers",
     description=(
-        "Returns delivery offers (PENDING, ACCEPTED, EXPIRED, REJECTED, CANCELLED) "
-        "for the authenticated RIDER (own offers only) or ADMIN. "
-        "Does not expose customer PII."
+        "Returns delivery offers wrapped in `{\"offers\": [{\"offer_id\": ..., \"order_id\": ...}]}` "
+        "for the authenticated RIDER (own offers only) or ADMIN. Full offer metadata remains "
+        "available internally in PostgreSQL and `DispatchService.list_rider_offers`. "
+        "Does not expose customer PII or internal fields."
     ),
 )
 async def list_rider_offers(
     id: UUID,
     current_user: Annotated[User, Depends(require_roles(UserRole.RIDER, UserRole.ADMIN))],
     dispatch_service: Annotated[DispatchService, Depends(get_dispatch_service)],
-) -> list[RiderOfferResponse]:
-    """Delegate authorized rider offer listing to DispatchService."""
-    return await dispatch_service.list_rider_offers(
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> RiderOfferListResponse:
+    """Delegate authorized bounded rider offer listing and project to exact contract shape."""
+    offers = await dispatch_service.list_rider_offers(
         rider_id=id,
         actor=current_user,
+        limit=limit,
+        offset=offset,
+    )
+    return RiderOfferListResponse(
+        offers=[
+            RiderOfferSummary(offer_id=offer.offer_id, order_id=offer.order_id)
+            for offer in offers
+        ]
     )
 
 

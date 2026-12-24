@@ -146,8 +146,8 @@ async def _pay_ready_and_assign(
         settings=settings,
     )
     await worker.run_once(block_ms=100)
-    offers = (await client.get(f"/api/riders/{rider_id}/offers", headers=rider_headers)).json()
-    offer = next(o for o in offers if o["order_id"] == str(order_id) and o["status"] == "PENDING")
+    offers = (await client.get(f"/api/riders/{rider_id}/offers", headers=rider_headers)).json()["offers"]
+    offer = next(o for o in offers if o["order_id"] == str(order_id))
     assert (
         await client.post(
             f"/api/riders/{rider_id}/offers/{offer['offer_id']}/accept",
