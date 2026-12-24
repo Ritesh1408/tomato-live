@@ -76,6 +76,28 @@ class Settings(BaseSettings):
     tracking_max_subscribers: int = Field(default=500, ge=1, le=100_000)
     tracking_max_connection_seconds: float = Field(default=1800.0, gt=0.1, le=86_400.0)
 
+    # AI-powered customer support (no hardcoded API keys)
+    support_llm_provider: Literal["auto", "mock", "openai_compatible"] = "auto"
+    support_llm_api_key: SecretStr | None = None
+    support_llm_base_url: str = "https://api.openai.com/v1"
+    support_llm_model: str = Field(default="gpt-4o-mini", min_length=1, max_length=128)
+    support_llm_timeout_seconds: float = Field(default=10.0, gt=0.1, le=60.0)
+    support_max_output_tokens: int = Field(default=512, ge=32, le=4096)
+    support_max_message_chars: int = Field(default=1000, ge=1, le=4000)
+    support_max_answer_chars: int = Field(default=2000, ge=100, le=8000)
+    support_max_tool_calls: int = Field(default=5, ge=1, le=15)
+    support_tool_timeout_seconds: float = Field(default=3.0, gt=0.1, le=30.0)
+    support_max_history_messages: int = Field(default=20, ge=2, le=100)
+    support_conversation_ttl_seconds: int = Field(default=86_400, ge=60, le=604_800)
+
+    # Deterministic delivery delay classification thresholds
+    delay_acceptance_threshold_seconds: int = Field(default=300, ge=30, le=7200)
+    delay_prep_threshold_seconds: int = Field(default=900, ge=60, le=14400)
+    delay_assignment_threshold_seconds: int = Field(default=180, ge=30, le=7200)
+    delay_stationary_window_seconds: int = Field(default=180, ge=30, le=3600)
+    delay_stationary_distance_meters: float = Field(default=50.0, gt=0.0, le=5000.0)
+    delay_eta_grace_minutes: float = Field(default=10.0, ge=0.0, le=120.0)
+
     # Health check probes
     health_check_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 
@@ -210,6 +232,26 @@ class Settings(BaseSettings):
         if not cleaned:
             return None
         return SecretStr(cleaned)
+
+    @field_validator("support_llm_api_key", mode="after")
+    @classmethod
+    def _validate_support_llm_api_key(cls, value: SecretStr | None) -> SecretStr | None:
+        """Normalize blank LLM API key values to None."""
+        if value is None:
+            return None
+        cleaned = value.get_secret_value().strip()
+        if not cleaned:
+            return None
+        return SecretStr(cleaned)
+
+    @field_validator("support_llm_base_url")
+    @classmethod
+    def _validate_support_llm_base_url(cls, value: str) -> str:
+        """Require HTTP(S) scheme for configurable LLM endpoints."""
+        cleaned = value.strip().rstrip("/")
+        if not cleaned.startswith(("https://", "http://")):
+            raise ValueError("SUPPORT_LLM_BASE_URL must use 'https://' or 'http://'.")
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_required_services(self) -> "Settings":

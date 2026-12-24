@@ -133,3 +133,32 @@ class OrderRepository:
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def list_recent_for_customer(
+        self,
+        customer_id: UUID,
+        *,
+        limit: int = 5,
+    ) -> list[Order]:
+        """Return a customer's most recent orders scoped strictly by `customer_id`."""
+        stmt = (
+            select(Order)
+            .where(Order.customer_id == customer_id)
+            .order_by(Order.created_at.desc())
+            .limit(limit)
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_by_id_for_customer(
+        self,
+        order_id: UUID,
+        customer_id: UUID,
+    ) -> Order | None:
+        """Fetch an order enforcing customer ownership directly in the SQL predicate."""
+        stmt = select(Order).where(
+            Order.id == order_id,
+            Order.customer_id == customer_id,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()

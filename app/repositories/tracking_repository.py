@@ -189,3 +189,32 @@ class TrackingEventRepository:
             return events, True
 
         return events, True
+
+    async def read_recent_events(
+        self,
+        *,
+        order_id: UUID,
+        count: int = 50,
+    ) -> list[StoredTrackingEvent]:
+        """Return up to `count` recent tracking events in chronological order (oldest first)."""
+        if self._redis is None:
+            raise RuntimeError("Redis client is not configured.")
+        raw_entries = await self._redis.xrevrange(
+            self.order_stream_key(order_id),
+            max="+",
+            min="-",
+            count=max(1, count),
+        )
+        events: list[StoredTrackingEvent] = []
+        for entry_id, fields in reversed(raw_entries):
+            if not isinstance(fields, dict) or "event" not in fields or "data" not in fields:
+                continue
+            events.append(
+                StoredTrackingEvent(
+                    event_id=str(entry_id),
+                    order_id=order_id,
+                    event_name=str(fields["event"]),
+                    payload_json=str(fields["data"]),
+                )
+            )
+        return events

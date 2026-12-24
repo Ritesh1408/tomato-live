@@ -12,7 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.api.errors import ForbiddenError, ServiceUnavailableError, UnauthorizedError
 from app.core.config import Settings
+from app.integrations.llm_provider import LLMProvider, create_llm_provider
 from app.models.user import User, UserRole
+from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.dispatch_queue import DispatchQueue
 from app.repositories.dispatch_repository import DispatchRepository, OfferRepository
 from app.repositories.order_repository import OrderRepository
@@ -25,6 +27,7 @@ from app.repositories.rider_repository import RiderRepository
 from app.repositories.tracking_repository import TrackingEventRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
+from app.services.delay_classifier import DelayClassifier, DelayClassifierConfig
 from app.services.dispatch_service import DispatchService
 from app.services.eta_service import EtaService
 from app.services.health_service import HealthService
@@ -32,6 +35,8 @@ from app.services.order_service import OrderService
 from app.services.payment_service import PaymentService
 from app.services.restaurant_service import RestaurantService
 from app.services.rider_service import RiderService
+from app.services.support_service import SupportService
+from app.services.support_tools import SupportToolExecutor
 from app.services.tracking_hub import OrderTrackingHub
 from app.services.tracking_service import OrderTrackingPublisher, OrderTrackingService
 
@@ -359,6 +364,43 @@ def get_dispatch_service(
     )
 
 
+def get_conversation_repository(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> ConversationRepository:
+    """Provide a bounded Redis-backed ConversationRepository."""
+    return ConversationRepository(
+        request.app.state.redis_client,
+        key_prefix=settings.redis_key_prefix,
+        max_history_messages=settings.support_max_history_messages,
+        ttl_seconds=settings.support_conversation_ttl_seconds,
+    )
+
+
+def get_llm_provider(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> LLMProvider:
+    """Provide the configured provider-independent LLM client."""
+    return create_llm_provider(settings)
+
+
+def get_delay_classifier(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> DelayClassifier:
+    """Provide the deterministic DelayClassifier with configured thresholds."""
+    return DelayClassifier(
+        DelayClassifierConfig(
+            acceptance_threshold_seconds=settings.delay_acceptance_threshold_seconds,
+            prep_threshold_seconds=settings.delay_prep_threshold_seconds,
+            assignment_threshold_seconds=settings.delay_assignment_threshold_seconds,
+            freshness_seconds=settings.rider_location_freshness_seconds,
+            stationary_window_seconds=settings.delay_stationary_window_seconds,
+            stationary_distance_meters=settings.delay_stationary_distance_meters,
+            eta_grace_minutes=settings.delay_eta_grace_minutes,
+        )
+    )
+
+
 async def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     auth_service: Annotated[AuthService, Depends(get_auth_service)],
@@ -374,6 +416,43 @@ async def get_current_user(
             code="MISSING_TOKEN",
         )
     return await auth_service.authenticate_token(credentials.credentials)
+
+
+def get_support_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    orders: Annotated[OrderRepository, Depends(get_order_repository)],
+    users: Annotated[UserRepository, Depends(get_user_repository)],
+    restaurants: Annotated[RestaurantRepository, Depends(get_restaurant_repository)],
+    dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
+    locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
+    tracking_repo: Annotated[TrackingEventRepository, Depends(get_tracking_repository)],
+    conversations: Annotated[ConversationRepository, Depends(get_conversation_repository)],
+    eta_service: Annotated[EtaService, Depends(get_eta_service)],
+    delay_classifier: Annotated[DelayClassifier, Depends(get_delay_classifier)],
+    provider: Annotated[LLMProvider, Depends(get_llm_provider)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> SupportService:
+    """Provide a request-scoped SupportService bound strictly to the authenticated caller."""
+    executor = SupportToolExecutor(
+        actor=current_user,
+        session=session,
+        orders=orders,
+        users=users,
+        restaurants=restaurants,
+        dispatch_jobs=dispatch_jobs,
+        locations=locations,
+        tracking_repo=tracking_repo,
+        eta_service=eta_service,
+        delay_classifier=delay_classifier,
+        settings=settings,
+    )
+    return SupportService(
+        settings=settings,
+        provider=provider,
+        conversations=conversations,
+        tool_executor=executor,
+    )
 
 
 def require_roles(*allowed_roles: UserRole) -> Callable[..., Awaitable[User]]:

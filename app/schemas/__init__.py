@@ -19,6 +19,12 @@ from app.schemas.rider import (
     RiderLocationResponse,
     UpdateRiderLocationRequest,
 )
+from app.schemas.support import (
+    DelayClassification,
+    SupportChatRequest,
+    SupportChatResponse,
+    SupportToolSource,
+)
 from app.schemas.tracking import (
     RiderCoordinates,
     TrackingEventName,
@@ -30,6 +36,7 @@ from app.schemas.tracking import (
 __all__ = [
     "AcceptOfferResponse",
     "CreateOrderRequest",
+    "DelayClassification",
     "DependencyHealth",
     "ErrorBody",
     "ErrorDetail",
@@ -47,6 +54,9 @@ __all__ = [
     "RiderCoordinates",
     "RiderLocationResponse",
     "RiderOfferResponse",
+    "SupportChatRequest",
+    "SupportChatResponse",
+    "SupportToolSource",
     "TokenResponse",
     "TrackingEventName",
     "TrackingEventPayload",
