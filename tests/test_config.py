@@ -65,3 +65,35 @@ def test_cors_and_normalization_parsing() -> None:
         cors_origins='["http://127.0.0.1:5173"]',
     )
     assert json_settings.cors_origins == ["http://127.0.0.1:5173"]
+
+
+@pytest.mark.parametrize("env_name", ["staging", "production"])
+def test_wildcard_cors_rejected_in_non_local_environments(env_name: str) -> None:
+    """Reject wildcard '*' CORS origins in staging and production."""
+    with pytest.raises(ValidationError, match="CORS_ORIGINS"):
+        Settings(
+            _env_file=None,
+            app_env=env_name,
+            database_url="postgresql+asyncpg://u:p@db.example.com:5432/app",
+            redis_url="rediss://redis.example.com:6379/0",
+            jwt_secret_key="a" * 40,
+            payment_webhook_secret="whsec_placeholder_test",
+            cors_origins="*",
+        )
+
+
+def test_wildcard_cors_disables_credentials_in_dev_middleware() -> None:
+    """Defense-in-depth: never enable allow_credentials with wildcard '*' origins."""
+    from app.main import create_app
+
+    dev_app = create_app(Settings(_env_file=None, app_env="development", cors_origins="*"))
+    cors_mw = next(m for m in dev_app.user_middleware if m.cls.__name__ == "CORSMiddleware")
+    assert cors_mw.kwargs["allow_credentials"] is False
+
+    explicit_app = create_app(
+        Settings(_env_file=None, app_env="development", cors_origins="https://app.example.com")
+    )
+    explicit_mw = next(
+        m for m in explicit_app.user_middleware if m.cls.__name__ == "CORSMiddleware"
+    )
+    assert explicit_mw.kwargs["allow_credentials"] is True

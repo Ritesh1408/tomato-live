@@ -274,6 +274,10 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Missing required settings for '{self.app_env}': {', '.join(missing)}."
                 )
+            if "*" in self.cors_origins:
+                raise ValueError(
+                    f"Wildcard '*' is not allowed in CORS_ORIGINS for '{self.app_env}'."
+                )
         return self
 
     def require_database_url(self) -> str:

@@ -1,193 +1,261 @@
 # Tomato Live
 
-Backend-only food delivery dispatch and live tracking system built with **FastAPI**, **PostgreSQL** (`SQLAlchemy 2.x async` + `asyncpg`), **Redis** (`redis.asyncio`), **Alembic**, and **Pydantic v2**.
+Backend-only food delivery dispatch, live tracking, payment webhook, and AI customer support system built for the Tomato Live Round 2 engineering evaluation. Designed for **50,000 orders/day** in a single city with strong PostgreSQL concurrency guarantees, Redis GEO/Streams/Pub-Sub performance, and zero Docker dependencies.
 
-> **Current Phase:** Project Foundation only. Dispatch, payments, and AI support are intentionally not implemented yet.
-
----
-
-## Project Structure
-
-```text
-D:\tomato-live\
-├── app\
-│   ├── main.py                  # FastAPI app factory, lifespan, middleware, router wiring
-│   ├── api\
-│   │   ├── deps.py              # Shared async FastAPI dependencies (DB session, Redis, services)
-│   │   ├── errors.py            # AppError hierarchy and unified JSON error handlers
-│   │   ├── router.py            # Root router (/health + versioned API prefix)
-│   │   └── v1\
-│   │       ├── router.py        # v1 router aggregator
-│   │       └── health.py        # /api/v1/health/live and /api/v1/health/ready
-│   ├── core\
-│   │   ├── config.py            # Pydantic v2 BaseSettings (no hardcoded credentials)
-│   │   ├── database.py          # SQLAlchemy 2.x async engine and session factory
-│   │   ├── logging.py           # Text/JSON logging with request-ID correlation
-│   │   └── redis.py             # Async Redis client factory and ping helper
-│   ├── models\
-│   │   └── base.py              # DeclarativeBase (naming conventions) and TimestampMixin
-│   ├── schemas\
-│   │   ├── common.py            # ErrorResponse, ErrorBody, ErrorDetail
-│   │   └── health.py            # LivenessResponse, ReadinessResponse, DependencyHealth
-│   ├── repositories\            # Persistence layer boundary (upcoming phases)
-│   ├── services\
-│   │   └── health_service.py    # Liveness and concurrent readiness probe logic
-│   ├── workers\                 # Background workers boundary (upcoming phases)
-│   └── integrations\            # External service clients boundary (upcoming phases)
-├── alembic\
-│   ├── env.py                   # Async Alembic environment reading Settings + Base.metadata
-│   ├── script.py.mako
-│   └── versions\
-├── tests\
-│   ├── conftest.py
-│   ├── test_config.py
-│   ├── test_errors.py
-│   └── test_health.py
-├── alembic.ini
-├── pyproject.toml
-├── requirements.txt
-├── .env.example
-└── .gitignore
-```
+> **Project Status:** Phases 1–8 and Phase 9.1 hardening are complete and verified (`120` pytest tests passing; `300/300` orders assigned & delivered in `38.65s` with `0` duplicates and max rider load `2`). No live hosted deployment URL exists yet — see [Deployment Guide](docs/deployment.md).
 
 ---
 
-## Prerequisites (Windows)
+## Implemented Requirements (M1–M7)
 
-- **Python 3.12+** (verified workspace venv: Python 3.12.7)
-- **PostgreSQL** installed locally as a Windows service (no Docker)
-- **Redis** installed locally (e.g., native Windows build or local Redis service; no Docker)
+| Milestone | Summary |
+| --- | --- |
+| **M1 — Auth & RBAC** | `CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN` roles; Argon2id hashing off-loop with startup-warmed timing equalization; HS256-locked JWTs; strict ownership enforcement; unified JSON error envelope with `X-Request-ID` |
+| **M2 — Order State Machine** | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + role-scoped cancellation windows; `PAID` gate before `ACCEPTED`; per-customer `Idempotency-Key` with SHA-256 fingerprint (`201` create / `200` replay / `409` conflict) |
+| **M3 — Rider Locations** | High-frequency Redis GEO (`lng, lat`) + ZSET `last_seen` + metadata hash updated atomically via `WATCH`/`MULTI`/`EXEC`; server UTC timestamps; `60s` offline rule; zero DB writes on routine GPS pings |
+| **M4 — Dispatch & Concurrency** | Durable PostgreSQL transactional outbox + Redis 5.0+ Streams consumer group (`XPENDING`/`XCLAIM` crash recovery, bounded `MAXLEN ~`); escalating `GEORADIUS` from restaurant pickup coordinates; load-aware candidate ranking; `30s` offer expiry; global lock order; partial unique DB indexes |
+| **M5 — Live Tracking & ETA** | Multiplexed SSE (`GET /api/orders/{id}/track`, 1 shared Pub/Sub listener per process); `Last-Event-ID` Stream replay; pre-subscribe race protection; stale-location invalidation; `15s` heartbeats; straight-line Haversine ETA |
+| **M6 — Payment Webhooks** | Exact raw-body HMAC-SHA256 (`X-Signature: t=<unix>,v1=<hex>`) verified before DB access; `hmac.compare_digest`; `±300s` tolerance; `64 KiB` body cap; `Decimal` JSON parsing; durable PostgreSQL idempotency |
+| **M7 — AI Customer Support** | `POST /api/support/ask` (alias `/api/support/chat`); 6 strictly read-only, ownership-checked tools; batched restaurant lookup; deterministic 8-state `DelayClassifier`; provider-independent LLM client with explicit mock fallback (`is_mock: true`); prompt-injection & output sanitization |
 
 ---
 
-## Local Setup (Windows PowerShell)
+## Technology Stack
 
-### 1. Open the repository and activate the virtual environment
+- **Runtime:** Python 3.12+ (verified local: `3.12.7`)
+- **API:** FastAPI, Uvicorn, Pydantic v2, `pydantic-settings`, `httpx`
+- **Database:** PostgreSQL 17, SQLAlchemy 2.x async (`asyncpg`), Alembic
+- **Realtime & Queues:** Redis 5.0.14.1+ (`redis.asyncio`, GEO, Streams, Pub/Sub)
+- **Security:** `argon2-cffi` (Argon2id), `PyJWT` (HS256), stdlib `hmac`/`hashlib` (HMAC-SHA256)
+- **Testing:** Pytest, `pytest-asyncio`, HTTPX
+
+---
+
+## Architecture Overview
+
+![Tomato Live Backend Architecture](docs/architecture.svg)
+
+Detailed documentation:
+- [docs/architecture.md](docs/architecture.md) — layers, request flows, Redis keyspace
+- [docs/dispatch.md](docs/dispatch.md) — outbox, worker recovery, lock ordering, 30s expiry, workload benchmark
+- [docs/database.md](docs/database.md) — schema, constraints, partial/composite indexes, migration chain
+- [docs/api.md](docs/api.md) — OpenAPI-verified endpoint contracts and schemas
+- [docs/deployment.md](docs/deployment.md) — non-Docker hosting guide, env vars, smoke checks
+
+---
+
+## Local Setup (Windows PowerShell 5.1, No Docker)
+
+### Prerequisites
+- Python **3.12+**
+- Local **PostgreSQL** service running (tested with PostgreSQL 17)
+- Local **Redis 5.0+** binary or service (tested with Redis `5.0.14.1`)
+
+### 1. Create virtual environment & install dependencies
 
 ```powershell
 cd D:\tomato-live
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
 ```
 
-If PowerShell blocks script execution for the current session:
+If PowerShell blocks activation scripts in your current session:
 
 ```powershell
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
 .\.venv\Scripts\Activate.ps1
 ```
 
-### 2. Upgrade `pip` and install dependencies
+### 2. Configure environment variables
 
-```powershell
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-### 3. Configure environment variables
-
-Copy `.env.example` to `.env` and fill in your local PostgreSQL and Redis connection details:
+Copy `.env.example` to `.env` and fill in your local values (never commit `.env`):
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Key variables in `.env`:
-
-- `DATABASE_URL`: must use `postgresql+asyncpg://...` (no credentials are hardcoded in source code).
-- `REDIS_URL`: must use `redis://...` or `rediss://...`.
-- `LOG_LEVEL`: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`.
-- `LOG_FORMAT`: `text` (recommended locally) or `json` (structured logs).
-- `CORS_ORIGINS`: comma-separated origins (or JSON array); leave empty to disable CORS.
-
-### 4. Verify local PostgreSQL and Redis services
-
-Check running services (run in an elevated PowerShell window if access is denied):
+Generate a random 32+ character JWT secret:
 
 ```powershell
-Get-Service *postgres*, *redis*
+.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-Ensure a database matching `DATABASE_URL` exists in PostgreSQL, e.g.:
+Key variables (see `.env.example` for all 60+ options):
+- `DATABASE_URL`: `postgresql+asyncpg://DB_USER:DB_PASSWORD@localhost:5432/tomato_live`
+- `REDIS_URL`: `redis://localhost:6379/0` *(tip: on Windows, use `127.0.0.1` if local Redis binds IPv4 only to avoid ~2s IPv6 fallback timeouts)*
+- `JWT_SECRET_KEY`: random string, minimum 32 characters
+- `PAYMENT_WEBHOOK_SECRET`: HMAC-SHA256 signing secret
+- `EVAL_ACTORS_ENABLED`: `false` by default (`true` enables `POST /api/eval/actors`)
+- `DISPATCH_WORKER_ENABLED`: `false` when running the standalone worker process
+- `SUPPORT_LLM_API_KEY`: optional (when unset, AI support uses `DeterministicMockLLMProvider` with `is_mock: true`)
+
+### 3. Verify PostgreSQL and Redis
 
 ```powershell
+# Confirm PostgreSQL service is running and create database if needed
+Get-Service *postgres*
 psql -U postgres -c "CREATE DATABASE tomato_live;"
+
+# Start local Redis (adjust path to your installation; run from Redis folder so dump.rdb stays there)
+Set-Location D:\tools\redis
+.\redis-server.exe .\redis.windows.conf
+
+# In a second PowerShell window, verify Redis responds
+& D:\tools\redis\redis-cli.exe -h 127.0.0.1 -p 6379 PING
 ```
 
-Verify Redis responds:
+### 4. Run database migrations
 
 ```powershell
-redis-cli ping
+cd D:\tomato-live
+.\.venv\Scripts\alembic upgrade head
+.\.venv\Scripts\alembic current
 ```
 
-*(If `psql` or `redis-cli` are not on your `PATH`, invoke them from their installation `bin` directory or add them to your Windows `PATH`.)*
+### 5. Start the API server
+
+```powershell
+.\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`
+
+### 6. Start the async dispatch worker (separate PowerShell window)
+
+```powershell
+cd D:\tomato-live
+.\.venv\Scripts\python.exe -m app.workers.dispatch_worker
+```
+
+*(Alternatively, for single-process local testing only, set `DISPATCH_WORKER_ENABLED=true` with a single Uvicorn worker.)*
 
 ---
 
-## Running the API
+## API Endpoint Reference
 
-Start the development server with auto-reload:
+See [docs/api.md](docs/api.md) for complete schemas, status codes, and error envelopes.
 
-```powershell
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-Endpoints available in this foundation phase:
-
-| Method | Path | Purpose |
+| Method | Path | Auth |
 | --- | --- | --- |
-| `GET` | `/health` | Lightweight top-level liveness check |
-| `GET` | `/api/v1/health/live` | Liveness probe (no external I/O) |
-| `GET` | `/api/v1/health/ready` | Readiness probe (checks PostgreSQL & Redis; returns `200` or `503`) |
-| `GET` | `/docs` | Interactive OpenAPI (Swagger) UI |
-| `GET` | `/redoc` | ReDoc API documentation |
+| `POST` | `/api/auth/register` | Public |
+| `POST` | `/api/auth/login` | Public |
+| `GET` | `/api/auth/me` | Bearer JWT |
+| `POST` | `/api/eval/actors` | `EVAL_ACTORS_ENABLED=true` |
+| `POST` | `/api/orders` | JWT (`CUSTOMER`) + `Idempotency-Key` |
+| `GET` | `/api/orders/{id}` | JWT (owner / restaurant / assigned rider / `ADMIN`) |
+| `POST` | `/api/orders/{id}/status` | JWT (role + ownership + assignment) |
+| `GET` | `/api/orders/{id}/track` | JWT (owning `CUSTOMER` / `ADMIN`) — SSE |
+| `POST` | `/api/payments/webhook` | HMAC `X-Signature: t=<unix>,v1=<hex>` |
+| `PUT` | `/api/restaurants/{id}/location` | JWT (owning `RESTAURANT` / `ADMIN`) |
+| `POST` | `/api/riders/{id}/location` | JWT (owning `RIDER` / `ADMIN`) |
+| `GET` | `/api/riders/{id}/offers` | JWT (owning `RIDER` / `ADMIN`) — `{"offers": [{"offer_id", "order_id"}]}` |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | JWT (owning `RIDER`) |
+| `POST` | `/api/support/ask` | JWT (`CUSTOMER` / `ADMIN`) |
+| `POST` | `/api/support/chat` | JWT (`CUSTOMER` / `ADMIN`) *(legacy alias)* |
+| `GET` | `/health` | Public |
+| `GET` | `/api/v1/health/live` | Public |
+| `GET` | `/api/v1/health/ready` | Public |
+
+### Roles & Ownership
+- **`CUSTOMER`:** creates orders, cancels only in `PLACED`, views/tracks/asks AI support only for own orders.
+- **`RESTAURANT`:** sets own pickup coordinates, transitions own orders `ACCEPTED`/`READY`, cancels before pickup.
+- **`RIDER`:** updates own GPS location, lists/accepts own offers, views and transitions only assigned orders (`PICKED_UP` → `DELIVERED`).
+- **`ADMIN`:** read/cancel/location management across resources; cannot self-register via `/api/auth/register`.
 
 ---
 
-## Database Migrations (Alembic)
+## Integration Examples
 
-`alembic.ini` intentionally contains no credentials. `alembic\env.py` reads `DATABASE_URL` from `.env` / environment variables and runs asynchronously via `asyncpg`.
+### Payment Webhook Signing (PowerShell + Python)
 
 ```powershell
-# Inspect current migration state
-alembic current
-
-# Create a new autogenerated migration once ORM models are added
-alembic revision --autogenerate -m "describe change"
-
-# Apply migrations
-alembic upgrade head
+.\.venv\Scripts\python.exe -c "import hashlib, hmac, json, time, urllib.request; secret = 'YOUR_CONFIGURED_WEBHOOK_SECRET'; body = json.dumps({'id':'evt_demo_1','type':'payment.succeeded','data':{'order_id':'ORDER_UUID','amount':499.0}}, separators=(',',':')).encode(); ts = int(time.time()); sig = hmac.new(secret.encode(), f'{ts}.'.encode() + body, hashlib.sha256).hexdigest(); req = urllib.request.Request('http://127.0.0.1:8000/api/payments/webhook', data=body, headers={'Content-Type':'application/json','X-Signature':f't={ts},v1={sig}'}); print(urllib.request.urlopen(req).read().decode())"
 ```
 
----
-
-## Running Tests
+### SSE Live Tracking
 
 ```powershell
-pytest
+curl.exe -N -H "Authorization: Bearer YOUR_CUSTOMER_JWT" -H "Last-Event-ID: 0-0" http://127.0.0.1:8000/api/orders/ORDER_UUID/track
 ```
 
-The foundation test suite uses `httpx.AsyncClient` with `ASGITransport` and does not require live PostgreSQL or Redis instances.
+### AI Customer Support
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/support/ask `
+  -Headers @{ Authorization = "Bearer YOUR_CUSTOMER_JWT" } `
+  -ContentType "application/json" `
+  -Body '{"message": "Where is my order ORDER_UUID and why is it late?"}'
+```
 
 ---
 
-## Error Response Contract
+## Testing & Workload Simulator
 
-All error responses (`AppError`, HTTP errors such as `404`/`405`, `422` validation errors, and unexpected `500` errors) share a single JSON envelope and include an `X-Request-ID` header:
+Ensure local PostgreSQL and Redis are running before executing integration tests:
 
-```json
-{
-  "error": {
-    "code": "VALIDATION_ERROR",
-    "message": "Request validation failed.",
-    "details": [
-      {
-        "field": "body.count",
-        "message": "Input should be a valid integer, unable to parse string as an integer",
-        "type": "int_parsing"
-      }
-    ],
-    "request_id": "a1b2c3d4e5f6..."
-  }
-}
+```powershell
+# Full test suite (120 unit, API, concurrency, SSE, AI support & stress tests)
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Reproducible 100-rider / 300-order / <=120s async dispatch workload with metrics output
+.\.venv\Scripts\python.exe -m pytest tests/test_eval_workload.py -v -s --log-cli-level=WARNING
+
+# Compile and migration checks
+.\.venv\Scripts\python.exe -m compileall -q app alembic tests
+.\.venv\Scripts\alembic check
 ```
+
+### Measured Benchmark Results (Local Windows, PostgreSQL 17 + Redis 5.0.14.1)
+
+- **100-rider / 300-order async dispatch workload** (`tests/test_eval_workload.py`, pooled engine `pool_size=15, max_overflow=20`, 2 concurrent workers):
+  - Provisioning (`401` actors + JWTs + Redis GEO): `0.58s`
+  - Setup (`300` orders + `300` webhooks + `300` `ACCEPTED` + `300` `READY`): `22.08s`
+  - Async dispatch + accept + pickup + delivery: **`38.65s`** *(budget: `120s`)*
+  - `assigned = 300`, `delivered = 300`, `pending_jobs = 0`, `failed_jobs = 0`, `expired_offers = 0`, `max_peak_per_rider = 2`, duplicates = `0`.
+- **Sample pooled endpoint latencies** (same workload run): `POST /api/orders` `16.85ms`, `POST /api/payments/webhook` `22.95ms`, `ACCEPTED` `21.02ms`, `READY` `30.73ms`, expired offer accept `409` `21.79ms`.
+- **Redis `GEORADIUS` lookup** (pooled, 25 sequential calls): `p50 = 2.04ms`, `p95 = 2.72ms`.
+- **Full regression suite:** `120 passed in 276.57s (0:04:36)`.
+
+---
+
+## Security Considerations
+
+- Zero hardcoded secrets in code or `.env.example`; `staging`/`production` fail fast if `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET_KEY`, or `PAYMENT_WEBHOOK_SECRET` are missing.
+- `CORS_ORIGINS=*` is rejected in `staging`/`production` and disables `allow_credentials` in local dev.
+- Passwords hashed with Argon2id; dummy verification equalizes missing-email login timing.
+- Webhooks verified over exact raw bytes with `hmac.compare_digest` **before** acquiring a DB session; secrets, raw bodies, and signatures are never logged.
+- Parameterized SQLAlchemy queries throughout (no string-interpolated SQL).
+- AI support enforces read-only tool allowlisting, SQL-level ownership predicates, `extra="forbid"`, tool-call caps, output secret redaction, and mutation-claim blocking.
+- `POST /api/eval/actors` is strictly opt-in via `EVAL_ACTORS_ENABLED=false` (default).
+
+---
+
+## Evaluator Configuration
+
+Set these environment variables on your evaluator deployment (never commit secret values):
+- `APP_ENV=production`
+- `LOG_FORMAT=json`
+- `EVAL_ACTORS_ENABLED=true` *(disable after evaluation completes)*
+- `PAYMENT_WEBHOOK_SECRET` *(configure to match the Round 2 evaluator signing secret)*
+- `JWT_SECRET_KEY` *(random 32+ character string)*
+- `DATABASE_URL` (`postgresql+asyncpg://...`), `REDIS_URL` (`redis://...` or `rediss://...`)
+
+---
+
+## Deployment
+
+See [docs/deployment.md](docs/deployment.md) for non-Docker native Python deployment instructions (Railway, Render, Linux VM), URL/SSL gotchas, DB pool sizing, persistent TCP Redis requirements, and post-deploy smoke checks.
+
+---
+
+## Known Limitations
+
+- `POST /api/eval/actors` uses best-effort compensating cleanup across PostgreSQL and Redis (not distributed 2PC against a hard `SIGKILL` mid-compensation) and is intentionally non-idempotent.
+- Load-aware dispatch checks active/pending counts prior to insert; concurrent workers may briefly offer the same rider simultaneously (strictly enforced at acceptance by locks and DB uniqueness).
+- Redis rider location/metadata keys have no TTL/pruning (negligible for single-city active fleets).
+- AI support conversations live in Redis (`24h` TTL; lost on Redis eviction/restart); `OpenAICompatibleLLMProvider` is tested via `httpx.MockTransport` without a live external key.
+- No HTTP rate-limiting middleware (omitted to avoid blocking evaluator bursts).
+- `ruff` / `pip-audit` are not installed in the local `.venv`.
+- Single-host benchmark results do not replace sustained multi-host peak load testing at 50,000 orders/day.

@@ -202,7 +202,9 @@ async def test_signature_failures_and_raw_body_mismatch_never_mutate_order(
         ("malformed", compact_body, {"Content-Type": "application/json", "X-Signature": "bad"}, "MALFORMED_SIGNATURE"),
         ("invalid", compact_body, _signed_request(compact_body, "wrong-secret"), "INVALID_SIGNATURE"),
         ("expired", compact_body, _signed_request(compact_body, webhook_secret, timestamp=now - 301), "SIGNATURE_EXPIRED"),
-        ("future", compact_body, _signed_request(compact_body, webhook_secret, timestamp=now + 301), "SIGNATURE_TIMESTAMP_OUT_OF_RANGE"),
+        # Margin >301s prevents wall-clock rollover into tolerance during preceding requests;
+        # exact +-300/+-301 boundaries are tested deterministically in test_webhook_signature.py.
+        ("future", compact_body, _signed_request(compact_body, webhook_secret, timestamp=now + 305), "SIGNATURE_TIMESTAMP_OUT_OF_RANGE"),
         ("reformatted", pretty_body, compact_sig, "INVALID_SIGNATURE"),
     ]
 

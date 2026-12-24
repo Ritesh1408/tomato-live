@@ -1,0 +1,203 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
+  <title id="title">Tomato Live Backend Architecture</title>
+  <desc id="desc">Architecture diagram showing Clients, FastAPI API Layer, PostgreSQL with transactional outbox, Redis GEO/Streams/Pub-Sub, async Dispatch Worker, Payment Webhook HMAC verification, SSE Tracking Hub, and Read-Only AI Support Tools.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .panel { fill: #1e293b; stroke: #334155; stroke-width: 1.5; rx: 12; }
+      .box { fill: #0b1220; stroke: #475569; stroke-width: 1.5; rx: 8; }
+      .accent { fill: #7f1d1d; stroke: #ef4444; stroke-width: 1.8; rx: 8; }
+      .pg { fill: #0c2238; stroke: #38bdf8; stroke-width: 1.8; rx: 8; }
+      .redis { fill: #2a1215; stroke: #f97316; stroke-width: 1.8; rx: 8; }
+      .worker { fill: #132a1d; stroke: #22c55e; stroke-width: 1.8; rx: 8; }
+      .ai { fill: #231736; stroke: #a855f7; stroke-width: 1.8; rx: 8; }
+      .h1 { font-family: Segoe UI, Arial, sans-serif; font-size: 24px; font-weight: 700; fill: #f8fafc; }
+      .sub { font-family: Segoe UI, Arial, sans-serif; font-size: 13px; fill: #94a3b8; }
+      .sec { font-family: Segoe UI, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #cbd5e1; letter-spacing: 0.04em; }
+      .lbl { font-family: Segoe UI, Arial, sans-serif; font-size: 13px; font-weight: 600; fill: #f1f5f9; }
+      .txt { font-family: Consolas, Menlo, monospace; font-size: 11px; fill: #cbd5e1; }
+      .tiny { font-family: Segoe UI, Arial, sans-serif; font-size: 11px; fill: #94a3b8; }
+      .edge { stroke: #94a3b8; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .edge-pg { stroke: #38bdf8; stroke-width: 1.6; fill: none; marker-end: url(#arrow-pg); }
+      .edge-redis { stroke: #f97316; stroke-width: 1.6; fill: none; marker-end: url(#arrow-redis); }
+      .edge-green { stroke: #22c55e; stroke-width: 1.6; fill: none; marker-end: url(#arrow-green); }
+      .edge-purple { stroke: #a855f7; stroke-width: 1.6; fill: none; marker-end: url(#arrow-purple); }
+      .edge-dash { stroke: #64748b; stroke-width: 1.3; stroke-dasharray: 5 4; fill: none; marker-end: url(#arrow); }
+      .elbl { font-family: Segoe UI, Arial, sans-serif; font-size: 10px; fill: #e2e8f0; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#94a3b8"/>
+    </marker>
+    <marker id="arrow-pg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-redis" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#f97316"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#a855f7"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="720" class="bg"/>
+
+  <!-- Header -->
+  <text x="36" y="46" class="h1">Tomato Live — Backend Architecture</text>
+  <text x="36" y="68" class="sub">FastAPI (Python 3.12+)  •  PostgreSQL 17 (SQLAlchemy 2.x Async + Alembic)  •  Redis 5.0+ (GEO, Streams, Pub/Sub)  •  Async Dispatch Worker</text>
+
+  <!-- Clients Panel -->
+  <rect x="28" y="96" width="210" height="470" class="panel"/>
+  <text x="46" y="122" class="sec">EXTERNAL ACTORS &amp; CLIENTS</text>
+
+  <rect x="44" y="142" width="178" height="62" class="box"/>
+  <text x="58" y="166" class="lbl">Customer</text>
+  <text x="58" y="185" class="tiny">Orders, SSE /track, /support/ask</text>
+
+  <rect x="44" y="220" width="178" height="62" class="box"/>
+  <text x="58" y="244" class="lbl">Restaurant</text>
+  <text x="58" y="263" class="tiny">Pickup coords, ACCEPTED/READY</text>
+
+  <rect x="44" y="298" width="178" height="62" class="box"/>
+  <text x="58" y="322" class="lbl">Rider</text>
+  <text x="58" y="341" class="tiny">GPS pings, /offers, /accept, deliver</text>
+
+  <rect x="44" y="376" width="178" height="66" class="accent"/>
+  <text x="58" y="400" class="lbl">Payment Provider</text>
+  <text x="58" y="418" class="tiny">POST /api/payments/webhook</text>
+  <text x="58" y="432" class="txt">X-Signature: t=...,v1=...</text>
+
+  <rect x="44" y="458" width="178" height="86" class="box"/>
+  <text x="58" y="482" class="lbl">Evaluator / Admin</text>
+  <text x="58" y="500" class="tiny">POST /api/eval/actors</text>
+  <text x="58" y="516" class="tiny">(EVAL_ACTORS_ENABLED flag)</text>
+  <text x="58" y="532" class="tiny">GET /docs, /health, /ready</text>
+
+  <!-- API Layer Panel -->
+  <rect x="276" y="96" width="320" height="470" class="panel"/>
+  <text x="294" y="122" class="sec">FASTAPI API LAYER (uvicorn)</text>
+
+  <rect x="292" y="140" width="288" height="50" class="box"/>
+  <text x="306" y="161" class="lbl">Middleware &amp; Auth</text>
+  <text x="306" y="178" class="tiny">X-Request-ID • HS256 JWT • RBAC • Argon2id</text>
+
+  <rect x="292" y="204" width="288" height="58" class="box"/>
+  <text x="306" y="226" class="lbl">Orders &amp; State Machine</text>
+  <text x="306" y="244" class="txt">POST /api/orders • GET /{id} • POST /status</text>
+  <text x="306" y="256" class="tiny">Idempotency-Key • payment gate • outbox write</text>
+
+  <rect x="292" y="274" width="288" height="54" class="box"/>
+  <text x="306" y="295" class="lbl">Riders, Restaurants &amp; Offers</text>
+  <text x="306" y="313" class="txt">/riders/{id}/location • /offers • /accept</text>
+
+  <rect x="292" y="340" width="288" height="58" class="accent"/>
+  <text x="306" y="362" class="lbl">Webhook Verifier (pre-DB)</text>
+  <text x="306" y="380" class="tiny">Raw-body HMAC-SHA256 • compare_digest</text>
+  <text x="306" y="392" class="tiny">±300s window • 64 KiB cap • Decimal JSON</text>
+
+  <rect x="292" y="410" width="288" height="62" class="box"/>
+  <text x="306" y="432" class="lbl">SSE Tracking Hub &amp; ETA Service</text>
+  <text x="306" y="449" class="txt">GET /api/orders/{id}/track (text/event-stream)</text>
+  <text x="306" y="463" class="tiny">1 shared Pub/Sub listener • Last-Event-ID • Haversine</text>
+
+  <rect x="292" y="484" width="288" height="64" class="ai"/>
+  <text x="306" y="506" class="lbl">AI Support Orchestrator</text>
+  <text x="306" y="523" class="txt">POST /api/support/ask  (alias: /chat)</text>
+  <text x="306" y="538" class="tiny">6 read-only tools • DelayClassifier • sanitizer</text>
+
+  <!-- Data & Worker Layer -->
+  <rect x="646" y="96" width="526" height="232" class="pg"/>
+  <text x="664" y="122" class="sec">POSTGRESQL 17 — AUTHORITATIVE SOURCE OF TRUTH</text>
+
+  <rect x="662" y="138" width="158" height="82" class="box"/>
+  <text x="674" y="159" class="lbl">Identity &amp; Profiles</text>
+  <text x="674" y="177" class="txt">users</text>
+  <text x="674" y="192" class="txt">rider_profiles (cap 2)</text>
+  <text x="674" y="207" class="txt">restaurant_profiles</text>
+
+  <rect x="832" y="138" width="160" height="82" class="box"/>
+  <text x="844" y="159" class="lbl">Orders &amp; Payments</text>
+  <text x="844" y="177" class="txt">orders (idempotency</text>
+  <text x="844" y="191" class="txt">  + state + assigned)</text>
+  <text x="844" y="207" class="txt">payment_webhook_events</text>
+
+  <rect x="1004" y="138" width="152" height="82" class="box"/>
+  <text x="1016" y="159" class="lbl">Outbox &amp; Offers</text>
+  <text x="1016" y="177" class="txt">dispatch_jobs (outbox)</text>
+  <text x="1016" y="192" class="txt">rider_offers (1 PENDING,</text>
+  <text x="1016" y="206" class="txt">  1 ACCEPTED per order)</text>
+
+  <text x="664" y="250" class="tiny">Lock order: orders → rider_profiles → dispatch_jobs → rider_offers   |   SKIP LOCKED outbox relay</text>
+  <text x="664" y="270" class="tiny">Partial indexes: active rider assignments, outbox pending, pending expires_at, ready unassigned</text>
+  <text x="664" y="290" class="tiny">Alembic async migrations (head: 4e2dde8fceeb) — 6 revisions</text>
+  <text x="664" y="310" class="tiny">Financial values stored as NUMERIC(12,2) — no floating-point comparisons</text>
+
+  <!-- Redis Panel -->
+  <rect x="646" y="346" width="526" height="160" class="redis"/>
+  <text x="664" y="372" class="sec">REDIS 5.0+ — GEO, STREAMS, PUB/SUB &amp; BOUNDED STATE</text>
+
+  <rect x="662" y="388" width="160" height="100" class="box"/>
+  <text x="674" y="408" class="lbl">Rider Location GEO</text>
+  <text x="674" y="426" class="txt">:riders:locations</text>
+  <text x="674" y="441" class="txt">:riders:last_seen</text>
+  <text x="674" y="456" class="txt">:riders:meta:{id}</text>
+  <text x="674" y="476" class="tiny">WATCH/MULTI • 60s fresh</text>
+
+  <rect x="834" y="388" width="158" height="100" class="box"/>
+  <text x="846" y="408" class="lbl">Dispatch Stream</text>
+  <text x="846" y="426" class="txt">:dispatch:stream</text>
+  <text x="846" y="444" class="tiny">Consumer group + PEL</text>
+  <text x="846" y="459" class="tiny">XPENDING + XCLAIM</text>
+  <text x="846" y="474" class="tiny">MAXLEN ~ 50,000</text>
+
+  <rect x="1004" y="388" width="152" height="100" class="box"/>
+  <text x="1016" y="404" class="lbl">Tracking &amp; Chat</text>
+  <text x="1016" y="419" class="txt">:tracking:order:{id}</text>
+  <text x="1016" y="430" class="tiny" style="font-size: 9px;">MAXLEN ~ 100 • TTL 24h</text>
+  <text x="1016" y="445" class="txt">:tracking:events</text>
+  <text x="1016" y="456" class="tiny" style="font-size: 9px;">Pub/Sub</text>
+  <text x="1016" y="471" class="txt">:support:conv:{id}</text>
+  <text x="1016" y="482" class="tiny" style="font-size: 9px;">up to 20 msgs • TTL 24h</text>
+
+  <!-- Worker Panel -->
+  <rect x="646" y="524" width="328" height="100" class="worker"/>
+  <text x="664" y="550" class="sec">ASYNC DISPATCH WORKER</text>
+  <text x="664" y="570" class="txt">python -m app.workers.dispatch_worker</text>
+  <text x="664" y="589" class="tiny">1. Sweep expired offers (30s)  2. Relay PG outbox</text>
+  <text x="664" y="606" class="tiny">3. Reclaim idle PEL  4. Escalating GEORADIUS + load rank</text>
+
+  <!-- External LLM Box -->
+  <rect x="994" y="524" width="178" height="100" class="ai"/>
+  <text x="1010" y="550" class="sec">LLM PROVIDER</text>
+  <text x="1010" y="570" class="tiny">OpenAI-compatible HTTP</text>
+  <text x="1010" y="587" class="tiny">(httpx + timeout + cap)</text>
+  <text x="1010" y="605" class="tiny">or explicit mock fallback</text>
+
+  <!-- Arrows -->
+  <line x1="238" y1="173" x2="290" y2="230" class="edge"/>
+  <line x1="238" y1="251" x2="290" y2="295" class="edge"/>
+  <line x1="238" y1="329" x2="290" y2="305" class="edge"/>
+  <line x1="238" y1="409" x2="290" y2="369" class="edge"/>
+  <line x1="238" y1="501" x2="290" y2="245" class="edge-dash"/>
+
+  <!-- API -> PG & Redis -->
+  <line x1="580" y1="226" x2="646" y2="195" class="edge-pg"/>
+  <line x1="580" y1="365" x2="646" y2="225" class="edge-pg"/>
+  <line x1="580" y1="302" x2="646" y2="415" class="edge-redis"/>
+  <line x1="580" y1="242" x2="646" y2="435" class="edge-redis"/>
+  <line x1="646" y1="455" x2="580" y2="442" class="edge-redis"/>
+  <line x1="580" y1="516" x2="994" y2="574" class="edge-purple"/>
+  <line x1="580" y1="504" x2="646" y2="285" class="edge-purple"/>
+  <line x1="580" y1="528" x2="646" y2="478" class="edge-purple"/>
+
+  <!-- Worker <-> Redis & PG -->
+  <line x1="910" y1="524" x2="910" y2="492" class="edge-green"/>
+  <line x1="742" y1="524" x2="742" y2="492" class="edge-green"/>
+  <line x1="810" y1="524" x2="810" y2="330" class="edge-green"/>
+
+  <!-- Footer -->
+  <text x="36" y="666" class="tiny">Verified baseline: 120 pytest tests passing  •  100-rider / 300-order async dispatch workload: 300/300 assigned &amp; delivered in 38.65s  •  0 duplicate assignments  •  max rider load = 2</text>
+  <text x="36" y="688" class="tiny">All Redis operations are compatible with Redis 5.0.14.1+  •  Zero Docker dependencies  •  All secrets loaded strictly from environment variables</text>
+</svg>
