@@ -1,5 +1,6 @@
 """Authentication service handling registration, login, and JWT user resolution."""
 
+from datetime import datetime
 import logging
 
 from sqlalchemy.exc import IntegrityError
@@ -152,8 +153,8 @@ class AuthService:
             user=UserResponse.model_validate(user),
         )
 
-    async def authenticate_token(self, token: str) -> User:
-        """Validate a bearer JWT and load the corresponding active user account."""
+    async def authenticate_token_with_expiry(self, token: str) -> tuple[User, datetime]:
+        """Validate a bearer JWT and return `(active_user, token_expires_at)`."""
         try:
             payload = decode_access_token(token, self._settings)
         except TokenValidationError as exc:
@@ -180,4 +181,9 @@ class AuthService:
                 code="INVALID_TOKEN",
             )
 
+        return user, payload.expires_at
+
+    async def authenticate_token(self, token: str) -> User:
+        """Validate a bearer JWT and load the corresponding active user account."""
+        user, _expires_at = await self.authenticate_token_with_expiry(token)
         return user

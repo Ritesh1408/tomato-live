@@ -25,6 +25,7 @@ from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.restaurant_profile import RestaurantProfile
 from app.models.rider_profile import RiderProfile
 from app.models.user import User, UserRole
+from app.services.tracking_hub import OrderTrackingHub
 
 
 @pytest.fixture
@@ -190,18 +191,34 @@ def db_session_factory(db_engine: AsyncEngine) -> async_sessionmaker[AsyncSessio
 
 
 @pytest.fixture
-def db_app(
+async def db_app(
     db_settings: Settings,
     db_engine: AsyncEngine,
     db_session_factory: async_sessionmaker[AsyncSession],
     db_redis_client: Redis | None,
-) -> FastAPI:
+) -> AsyncIterator[FastAPI]:
     """Create a FastAPI app attached directly to the per-test PostgreSQL and Redis instances."""
     application = create_app(db_settings)
     application.state.db_engine = db_engine
     application.state.db_session_factory = db_session_factory
     application.state.redis_client = db_redis_client
-    return application
+    hub = (
+        OrderTrackingHub(
+            redis_client=db_redis_client,
+            channel=f"{db_settings.redis_key_prefix}:tracking:events",
+            subscriber_queue_size=db_settings.tracking_subscriber_queue_size,
+            max_subscribers=db_settings.tracking_max_subscribers,
+        )
+        if db_redis_client is not None
+        else None
+    )
+    application.state.tracking_hub = hub
+    try:
+        yield application
+    finally:
+        if application.state.tracking_hub is not None:
+            await application.state.tracking_hub.close()
+            application.state.tracking_hub = None
 
 
 @pytest.fixture

@@ -66,6 +66,16 @@ class Settings(BaseSettings):
     dispatch_stream_claim_idle_ms: int = Field(default=30_000, ge=1_000, le=600_000)
     dispatch_worker_enabled: bool = False
 
+    # Live order tracking and ETA
+    eta_avg_speed_kmh: float = Field(default=25.0, gt=0.0, le=200.0)
+    eta_prep_buffer_minutes: float = Field(default=0.0, ge=0.0, le=120.0)
+    tracking_heartbeat_seconds: float = Field(default=15.0, gt=0.05, le=120.0)
+    tracking_stream_maxlen: int = Field(default=100, ge=10, le=10_000)
+    tracking_stream_ttl_seconds: int = Field(default=86_400, ge=60, le=604_800)
+    tracking_subscriber_queue_size: int = Field(default=64, ge=4, le=1024)
+    tracking_max_subscribers: int = Field(default=500, ge=1, le=100_000)
+    tracking_max_connection_seconds: float = Field(default=1800.0, gt=0.1, le=86_400.0)
+
     # Health check probes
     health_check_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 

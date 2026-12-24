@@ -9,13 +9,20 @@ from redis.exceptions import RedisError
 from app.api.errors import ForbiddenError, NotFoundError, ServiceUnavailableError
 from app.core.config import Settings
 from app.models.user import User, UserRole
-from app.repositories.rider_location_repository import RiderLocationRepository
+from app.repositories.order_repository import OrderRepository
+from app.repositories.restaurant_repository import RestaurantRepository
+from app.repositories.rider_location_repository import (
+    RiderLocationRepository,
+    StoredRiderLocation,
+)
 from app.repositories.rider_repository import RiderRepository
 from app.schemas.rider import (
     RiderAvailabilityStatus,
     RiderLocationResponse,
     UpdateRiderLocationRequest,
 )
+from app.schemas.tracking import TrackingEventName
+from app.services.tracking_service import OrderTrackingPublisher
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +57,16 @@ class RiderService:
         riders: RiderRepository,
         locations: RiderLocationRepository,
         settings: Settings,
+        orders: OrderRepository | None = None,
+        restaurants: RestaurantRepository | None = None,
+        tracking_publisher: OrderTrackingPublisher | None = None,
     ) -> None:
         self._riders = riders
         self._locations = locations
         self._settings = settings
+        self._orders = orders
+        self._restaurants = restaurants
+        self._tracking_publisher = tracking_publisher
 
     async def update_location(
         self,
@@ -93,7 +106,7 @@ class RiderService:
         capacity = profile.capacity
 
         try:
-            await self._locations.update_location(
+            stored = await self._locations.update_location(
                 rider_id=rider_id,
                 lat=payload.lat,
                 lng=payload.lng,
@@ -113,6 +126,21 @@ class RiderService:
                 message="Rider location service is temporarily unavailable.",
                 code="LOCATION_STORE_UNAVAILABLE",
             ) from exc
+
+        # Best-effort tracking fan-out only when this update wasn't rejected as out-of-order.
+        if (
+            stored
+            and self._tracking_publisher is not None
+            and self._tracking_publisher.is_configured
+            and self._orders is not None
+        ):
+            await self._publish_tracking_updates(
+                rider_id=rider_id,
+                payload=payload,
+                recorded_at=recorded_at,
+                is_available=is_available,
+                capacity=capacity,
+            )
 
         is_online = evaluate_rider_online_status(
             is_available=is_available,
@@ -138,6 +166,51 @@ class RiderService:
             is_online=is_online,
             freshness_seconds=self._settings.rider_location_freshness_seconds,
         )
+
+    async def _publish_tracking_updates(
+        self,
+        *,
+        rider_id: UUID,
+        payload: UpdateRiderLocationRequest,
+        recorded_at: datetime,
+        is_available: bool,
+        capacity: int,
+    ) -> None:
+        """Publish best-effort location tracking updates strictly to active assigned orders."""
+        assert self._orders is not None and self._tracking_publisher is not None
+        try:
+            active_orders = await self._orders.list_active_orders_for_rider(rider_id)
+            if not active_orders:
+                return
+            profiles = {}
+            if self._restaurants is not None:
+                restaurant_ids = list({order.restaurant_id for order in active_orders})
+                profiles = await self._restaurants.get_profiles_by_user_ids(restaurant_ids)
+            rider_snapshot = StoredRiderLocation(
+                rider_id=rider_id,
+                lat=payload.lat,
+                lng=payload.lng,
+                last_seen_epoch=recorded_at.timestamp(),
+                recorded_at_iso=recorded_at.isoformat(),
+                is_available_cached=is_available,
+                capacity_cached=capacity,
+                accuracy=payload.accuracy,
+            )
+            for order in active_orders:
+                await self._tracking_publisher.publish_order_event(
+                    order=order,
+                    event_name=TrackingEventName.RIDER_LOCATION_UPDATED,
+                    restaurant_profile=profiles.get(order.restaurant_id),
+                    rider_snapshot=rider_snapshot,
+                    now=recorded_at,
+                )
+        except Exception as exc:  # noqa: BLE001
+            # Tracking fan-out must never fail or block rider GPS ingestion.
+            logger.warning(
+                "rider_tracking_fanout_failed rider_id=%s error_type=%s",
+                rider_id,
+                type(exc).__name__,
+            )
 
     async def get_effective_availability(
         self,

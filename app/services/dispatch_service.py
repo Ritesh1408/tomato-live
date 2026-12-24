@@ -21,6 +21,8 @@ from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
 from app.schemas.dispatch import AcceptOfferResponse, RiderOfferResponse
+from app.schemas.tracking import TrackingEventName
+from app.services.tracking_service import OrderTrackingPublisher
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,7 @@ class DispatchService:
         offers: OfferRepository,
         queue: DispatchQueue | None,
         settings: Settings,
+        tracking_publisher: OrderTrackingPublisher | None = None,
     ) -> None:
         self._session = session
         self._orders = orders
@@ -66,6 +69,7 @@ class DispatchService:
         self._offers = offers
         self._queue = queue
         self._settings = settings
+        self._tracking_publisher = tracking_publisher
 
     async def process_dispatch_job(self, *, order_id: UUID) -> DispatchOutcome:
         """Process one dispatch cycle for `order_id` idempotently under row locks."""
@@ -551,6 +555,30 @@ class DispatchService:
             order_id,
             rider_id,
         )
+        if self._tracking_publisher is not None and self._tracking_publisher.is_configured:
+            try:
+                restaurant_profile = await self._restaurants.get_active_profile_by_user_id(
+                    order.restaurant_id
+                )
+                rider_snapshot = None
+                if self._locations.is_configured:
+                    try:
+                        rider_snapshot = await self._locations.get_location_snapshot(rider_id)
+                    except (RedisError, OSError, TimeoutError):
+                        rider_snapshot = None
+                await self._tracking_publisher.publish_order_event(
+                    order=order,
+                    event_name=TrackingEventName.RIDER_ASSIGNED,
+                    restaurant_profile=restaurant_profile,
+                    rider_snapshot=rider_snapshot,
+                    now=db_now,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "dispatch_tracking_publish_failed order_id=%s error_type=%s",
+                    order_id,
+                    type(exc).__name__,
+                )
         return AcceptOfferResponse(
             offer_id=offer_id,
             order_id=order_id,

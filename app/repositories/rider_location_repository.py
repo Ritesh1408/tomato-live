@@ -109,8 +109,12 @@ class RiderLocationRepository:
         is_available: bool,
         capacity: int,
         accuracy: float | None = None,
-    ) -> None:
-        """Atomically update GEO coordinate, last-seen ZSET score, and rider metadata hash."""
+    ) -> bool:
+        """Atomically update GEO coordinate, last-seen ZSET score, and rider metadata hash.
+
+        Returns `True` when stored, or `False` when ignored as strictly older than the
+        rider's currently recorded timestamp.
+        """
         if self._redis is None:
             raise RuntimeError("Redis client is not configured.")
 
@@ -139,7 +143,7 @@ class RiderLocationRepository:
                     existing_score = await pipe.zscore(self.last_seen_key, member)
                     if existing_score is not None and float(existing_score) > epoch:
                         await pipe.unwatch()
-                        return
+                        return False
 
                     pipe.multi()
                     # Redis GEOADD requires longitude FIRST, latitude SECOND.
@@ -149,7 +153,7 @@ class RiderLocationRepository:
                     if accuracy is None:
                         pipe.hdel(meta_key, "accuracy")
                     await pipe.execute()
-                    return
+                    return True
                 except WatchError:
                     continue
             raise RuntimeError("Exceeded retry limit updating rider location concurrently.")

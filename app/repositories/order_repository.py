@@ -120,3 +120,16 @@ class OrderRepository:
             for rider_id, count in result.all()
             if rider_id is not None
         }
+
+    async def list_active_orders_for_rider(self, rider_id: UUID) -> list[Order]:
+        """Return active assigned orders (`READY` or `PICKED_UP`) for a rider."""
+        stmt = (
+            select(Order)
+            .where(
+                Order.assigned_rider_id == rider_id,
+                Order.status.in_((OrderStatus.READY, OrderStatus.PICKED_UP)),
+            )
+            .order_by(Order.created_at.asc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())

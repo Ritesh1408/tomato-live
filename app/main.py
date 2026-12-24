@@ -20,6 +20,7 @@ from app.core.database import create_db_engine, create_session_factory, dispose_
 from app.core.logging import configure_logging, request_id_var
 from app.core.redis import close_redis_client, create_redis_client
 from app.core.security import warm_password_hasher
+from app.services.tracking_hub import OrderTrackingHub
 from app.workers.dispatch_worker import DispatchWorker
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     if settings.redis_url is not None:
         app.state.redis_client = create_redis_client(settings)
+        app.state.tracking_hub = OrderTrackingHub(
+            redis_client=app.state.redis_client,
+            channel=f"{settings.redis_key_prefix}:tracking:events",
+            subscriber_queue_size=settings.tracking_subscriber_queue_size,
+            max_subscribers=settings.tracking_max_subscribers,
+        )
         logger.info("Initialized async Redis client.")
     else:
         logger.warning("REDIS_URL is not configured; Redis readiness will report unconfigured.")
@@ -151,13 +158,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     await worker_task
             app.state.dispatch_worker_task = None
 
+        tracking_hub: OrderTrackingHub | None = app.state.tracking_hub
         redis_client = app.state.redis_client
         db_engine = app.state.db_engine
+        app.state.tracking_hub = None
         app.state.redis_client = None
         app.state.db_engine = None
         app.state.db_session_factory = None
 
         try:
+            if tracking_hub is not None:
+                await tracking_hub.close()
             if redis_client is not None:
                 await close_redis_client(redis_client)
                 logger.info("Closed async Redis client.")
@@ -186,6 +197,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.db_engine = None
     application.state.db_session_factory = None
     application.state.redis_client = None
+    application.state.tracking_hub = None
     application.state.dispatch_worker_task = None
 
     register_exception_handlers(application)

@@ -18,11 +18,17 @@ from app.models.user import User, UserRole
 from app.repositories.dispatch_queue import DispatchQueue
 from app.repositories.dispatch_repository import DispatchRepository, OfferRepository
 from app.repositories.order_repository import OrderRepository
+from app.repositories.restaurant_repository import RestaurantRepository
+from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.order import CreateOrderRequest, UpdateOrderStatusRequest
 from app.services.order_state_machine import (
     assert_can_view_order,
     validate_order_transition,
+)
+from app.services.tracking_service import (
+    OrderTrackingPublisher,
+    event_name_for_order_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +91,9 @@ class OrderService:
         offers: OfferRepository | None = None,
         dispatch_queue: DispatchQueue | None = None,
         dispatch_max_attempts: int = 5,
+        restaurants: RestaurantRepository | None = None,
+        locations: RiderLocationRepository | None = None,
+        tracking_publisher: OrderTrackingPublisher | None = None,
     ) -> None:
         self._session = session
         self._orders = orders
@@ -93,6 +102,9 @@ class OrderService:
         self._offers = offers
         self._dispatch_queue = dispatch_queue
         self._dispatch_max_attempts = dispatch_max_attempts
+        self._restaurants = restaurants
+        self._locations = locations
+        self._tracking_publisher = tracking_publisher
 
     async def create_order(
         self,
@@ -324,6 +336,38 @@ class OrderService:
             previous_status.value,
             updated_status_value,
         )
+        if self._tracking_publisher is not None and self._tracking_publisher.is_configured:
+            try:
+                restaurant_profile = (
+                    await self._restaurants.get_active_profile_by_user_id(updated.restaurant_id)
+                    if self._restaurants is not None
+                    else None
+                )
+                rider_snapshot = None
+                if (
+                    updated.assigned_rider_id is not None
+                    and updated.status not in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}
+                    and self._locations is not None
+                    and self._locations.is_configured
+                ):
+                    try:
+                        rider_snapshot = await self._locations.get_location_snapshot(
+                            updated.assigned_rider_id
+                        )
+                    except (RedisError, OSError, TimeoutError):
+                        rider_snapshot = None
+                await self._tracking_publisher.publish_order_event(
+                    order=updated,
+                    event_name=event_name_for_order_status(updated.status),
+                    restaurant_profile=restaurant_profile,
+                    rider_snapshot=rider_snapshot,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "order_tracking_publish_failed order_id=%s error_type=%s",
+                    updated_id,
+                    type(exc).__name__,
+                )
         return updated
 
     @staticmethod

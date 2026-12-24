@@ -51,6 +51,25 @@ class RestaurantRepository:
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def get_profiles_by_user_ids(
+        self,
+        restaurant_ids: list[UUID],
+    ) -> dict[UUID, RestaurantProfile]:
+        """Batch-fetch active restaurant profiles keyed by `user_id`."""
+        if not restaurant_ids:
+            return {}
+        stmt = (
+            select(RestaurantProfile)
+            .join(User, User.id == RestaurantProfile.user_id)
+            .where(
+                RestaurantProfile.user_id.in_(restaurant_ids),
+                User.is_active.is_(True),
+                User.role == UserRole.RESTAURANT,
+            )
+        )
+        result = await self._session.execute(stmt)
+        return {profile.user_id: profile for profile in result.scalars().all()}
+
     async def upsert_pickup_location(
         self,
         *,

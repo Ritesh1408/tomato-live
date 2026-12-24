@@ -19,6 +19,13 @@ from app.schemas.rider import (
     RiderLocationResponse,
     UpdateRiderLocationRequest,
 )
+from app.schemas.tracking import (
+    RiderCoordinates,
+    TrackingEventName,
+    TrackingEventPayload,
+    TrackingHeartbeatPayload,
+    TrackingStatus,
+)
 
 __all__ = [
     "AcceptOfferResponse",
@@ -37,9 +44,14 @@ __all__ = [
     "RegisterRequest",
     "RestaurantLocationResponse",
     "RiderAvailabilityStatus",
+    "RiderCoordinates",
     "RiderLocationResponse",
     "RiderOfferResponse",
     "TokenResponse",
+    "TrackingEventName",
+    "TrackingEventPayload",
+    "TrackingHeartbeatPayload",
+    "TrackingStatus",
     "UpdateOrderStatusRequest",
     "UpdateRestaurantLocationRequest",
     "UpdateRiderLocationRequest",

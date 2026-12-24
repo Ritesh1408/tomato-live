@@ -3,13 +3,23 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi.responses import StreamingResponse
 
-from app.api.deps import get_current_user, get_order_service, require_roles
+from app.api.deps import (
+    StreamAuthContext,
+    get_current_user,
+    get_order_service,
+    get_tracking_service,
+    require_roles,
+    require_stream_auth_roles,
+)
 from app.api.errors import default_error_responses
 from app.models.user import User, UserRole
 from app.schemas.order import CreateOrderRequest, OrderResponse, UpdateOrderStatusRequest
+from app.schemas.tracking import TrackingEventPayload
 from app.services.order_service import OrderService
+from app.services.tracking_service import OrderTrackingService
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
@@ -65,6 +75,73 @@ async def get_order(
     """Delegate authorized order lookup to OrderService."""
     order = await order_service.get_order(order_id=id, actor=current_user)
     return OrderResponse.model_validate(order)
+
+
+@router.get(
+    "/{id}/track",
+    response_class=StreamingResponse,
+    responses={
+        status.HTTP_200_OK: {
+            "content": {
+                "text/event-stream": {
+                    "schema": {"type": "string"},
+                }
+            },
+            "description": (
+                "Server-Sent Events live tracking stream. Emits `snapshot`, "
+                "`order.status_updated`, `rider.assigned`, `rider.location_updated`, "
+                "`rider.location_stale`, `order.completed`, `order.cancelled`, and "
+                "`heartbeat` events. Supports `Last-Event-ID` reconnection via Redis "
+                "Stream IDs. ETA is straight-line Haversine distance divided by "
+                "configurable speed (not road-route accuracy). Payload schema: "
+                "`TrackingEventPayload`. Closes cleanly when the order terminates or "
+                "the Bearer JWT expires."
+            ),
+        },
+        **default_error_responses(401, 403, 404, 422, 503),
+    },
+    openapi_extra={
+        "x-tracking-payload-schema": TrackingEventPayload.model_json_schema(),
+    },
+    summary="Stream live order tracking updates (SSE)",
+    description=(
+        "Streams real-time tracking snapshots, status changes, rider assignment, "
+        "fresh rider GPS coordinates, stale-location invalidations, straight-line "
+        "ETA estimates, and heartbeats as Server-Sent Events (`text/event-stream`). "
+        "Only the owning CUSTOMER or an ADMIN may subscribe; missing or non-owned "
+        "customer orders return 404."
+    ),
+)
+async def track_order(
+    id: UUID,
+    request: Request,
+    stream_auth: Annotated[
+        StreamAuthContext,
+        Depends(require_stream_auth_roles(UserRole.CUSTOMER, UserRole.ADMIN)),
+    ],
+    tracking_service: Annotated[OrderTrackingService, Depends(get_tracking_service)],
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+) -> StreamingResponse:
+    """Authorize and pre-subscribe with short-lived DB access, then stream SSE updates."""
+    queue = await tracking_service.authorize_and_subscribe(
+        order_id=id,
+        actor=stream_auth.user,
+    )
+    return StreamingResponse(
+        tracking_service.stream_order_events(
+            order_id=id,
+            request=request,
+            last_event_id=last_event_id,
+            token_expires_at=stream_auth.expires_at,
+            pre_subscribed_queue=queue,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post(

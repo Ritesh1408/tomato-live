@@ -1,6 +1,8 @@
 """Reusable async FastAPI dependency providers for DB, Redis, auth, and services."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -20,14 +22,18 @@ from app.repositories.payment_webhook_event_repository import (
 from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
+from app.repositories.tracking_repository import TrackingEventRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
 from app.services.dispatch_service import DispatchService
+from app.services.eta_service import EtaService
 from app.services.health_service import HealthService
 from app.services.order_service import OrderService
 from app.services.payment_service import PaymentService
 from app.services.restaurant_service import RestaurantService
 from app.services.rider_service import RiderService
+from app.services.tracking_hub import OrderTrackingHub
+from app.services.tracking_service import OrderTrackingPublisher, OrderTrackingService
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -156,13 +162,98 @@ def get_dispatch_queue(
     return DispatchQueue(client, key_prefix=settings.redis_key_prefix)
 
 
+def get_eta_service(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> EtaService:
+    """Provide the configured straight-line Haversine EtaService."""
+    return EtaService(
+        avg_speed_kmh=settings.eta_avg_speed_kmh,
+        prep_buffer_minutes=settings.eta_prep_buffer_minutes,
+        freshness_seconds=settings.rider_location_freshness_seconds,
+    )
+
+
+def get_tracking_repository(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> TrackingEventRepository:
+    """Provide a TrackingEventRepository bound to the shared app Redis client."""
+    client: Redis | None = request.app.state.redis_client
+    return TrackingEventRepository(
+        client,
+        key_prefix=settings.redis_key_prefix,
+        stream_maxlen=settings.tracking_stream_maxlen,
+        stream_ttl_seconds=settings.tracking_stream_ttl_seconds,
+    )
+
+
+def get_tracking_publisher(
+    tracking_repo: Annotated[TrackingEventRepository, Depends(get_tracking_repository)],
+    eta_service: Annotated[EtaService, Depends(get_eta_service)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> OrderTrackingPublisher:
+    """Provide a best-effort OrderTrackingPublisher."""
+    return OrderTrackingPublisher(
+        tracking_repo=tracking_repo,
+        eta_service=eta_service,
+        freshness_seconds=settings.rider_location_freshness_seconds,
+    )
+
+
+def get_tracking_hub(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> OrderTrackingHub:
+    """Return the shared per-process OrderTrackingHub (creating lazily if needed)."""
+    hub: OrderTrackingHub | None = getattr(request.app.state, "tracking_hub", None)
+    if hub is None:
+        hub = OrderTrackingHub(
+            redis_client=request.app.state.redis_client,
+            channel=f"{settings.redis_key_prefix}:tracking:events",
+            subscriber_queue_size=settings.tracking_subscriber_queue_size,
+            max_subscribers=settings.tracking_max_subscribers,
+        )
+        request.app.state.tracking_hub = hub
+    return hub
+
+
+def get_tracking_service(
+    request: Request,
+    locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
+    tracking_repo: Annotated[TrackingEventRepository, Depends(get_tracking_repository)],
+    tracking_hub: Annotated[OrderTrackingHub, Depends(get_tracking_hub)],
+    eta_service: Annotated[EtaService, Depends(get_eta_service)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> OrderTrackingService:
+    """Provide an OrderTrackingService without holding a DB session across SSE streams."""
+    session_factory: async_sessionmaker[AsyncSession] | None = (
+        request.app.state.db_session_factory
+    )
+    if session_factory is None:
+        raise ServiceUnavailableError(
+            message="Database is not configured.",
+            code="DATABASE_UNCONFIGURED",
+        )
+    return OrderTrackingService(
+        session_factory=session_factory,
+        locations=locations,
+        tracking_repo=tracking_repo,
+        tracking_hub=tracking_hub,
+        eta_service=eta_service,
+        settings=settings,
+    )
+
+
 def get_order_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     orders: Annotated[OrderRepository, Depends(get_order_repository)],
     users: Annotated[UserRepository, Depends(get_user_repository)],
+    restaurants: Annotated[RestaurantRepository, Depends(get_restaurant_repository)],
+    locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
     dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
     offers: Annotated[OfferRepository, Depends(get_offer_repository)],
     dispatch_queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
+    tracking_publisher: Annotated[OrderTrackingPublisher, Depends(get_tracking_publisher)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> OrderService:
     """Provide a request-scoped OrderService."""
@@ -174,6 +265,9 @@ def get_order_service(
         offers=offers,
         dispatch_queue=dispatch_queue,
         dispatch_max_attempts=settings.dispatch_max_attempts,
+        restaurants=restaurants,
+        locations=locations,
+        tracking_publisher=tracking_publisher,
     )
 
 
@@ -205,6 +299,9 @@ def get_payment_service(
 def get_rider_service(
     riders: Annotated[RiderRepository, Depends(get_rider_repository)],
     locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
+    orders: Annotated[OrderRepository, Depends(get_order_repository)],
+    restaurants: Annotated[RestaurantRepository, Depends(get_restaurant_repository)],
+    tracking_publisher: Annotated[OrderTrackingPublisher, Depends(get_tracking_publisher)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> RiderService:
     """Provide a request-scoped RiderService."""
@@ -212,6 +309,9 @@ def get_rider_service(
         riders=riders,
         locations=locations,
         settings=settings,
+        orders=orders,
+        restaurants=restaurants,
+        tracking_publisher=tracking_publisher,
     )
 
 
@@ -241,6 +341,7 @@ def get_dispatch_service(
     dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
     offers: Annotated[OfferRepository, Depends(get_offer_repository)],
     queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
+    tracking_publisher: Annotated[OrderTrackingPublisher, Depends(get_tracking_publisher)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> DispatchService:
     """Provide a request-scoped DispatchService."""
@@ -254,6 +355,7 @@ def get_dispatch_service(
         offers=offers,
         queue=queue,
         settings=settings,
+        tracking_publisher=tracking_publisher,
     )
 
 
@@ -287,5 +389,65 @@ def require_roles(*allowed_roles: UserRole) -> Callable[..., Awaitable[User]]:
                 code="INSUFFICIENT_ROLE",
             )
         return current_user
+
+    return _dependency
+
+
+@dataclass(frozen=True, slots=True)
+class StreamAuthContext:
+    """Validated user and token expiration timestamp for long-lived SSE connections."""
+
+    user: User
+    expires_at: datetime
+
+
+async def get_stream_auth_for_roles(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> StreamAuthContext:
+    """Authenticate a Bearer JWT using a short-lived DB session and return user + expiry."""
+    if (
+        credentials is None
+        or credentials.scheme.lower() != "bearer"
+        or not credentials.credentials
+    ):
+        raise UnauthorizedError(
+            message="Bearer access token is required.",
+            code="MISSING_TOKEN",
+        )
+    session_factory: async_sessionmaker[AsyncSession] | None = (
+        request.app.state.db_session_factory
+    )
+    if session_factory is None:
+        raise ServiceUnavailableError(
+            message="Database is not configured.",
+            code="DATABASE_UNCONFIGURED",
+        )
+    async with session_factory() as session:
+        auth_service = AuthService(
+            session=session,
+            users=UserRepository(session),
+            settings=settings,
+        )
+        user, expires_at = await auth_service.authenticate_token_with_expiry(
+            credentials.credentials
+        )
+        return StreamAuthContext(user=user, expires_at=expires_at)
+
+
+def require_stream_auth_roles(*allowed_roles: UserRole) -> Callable[..., Awaitable[StreamAuthContext]]:
+    """Build an SSE auth+role dependency returning `StreamAuthContext` (DB session closed)."""
+    allowed = frozenset(allowed_roles)
+
+    async def _dependency(
+        auth_ctx: Annotated[StreamAuthContext, Depends(get_stream_auth_for_roles)],
+    ) -> StreamAuthContext:
+        if auth_ctx.user.role not in allowed:
+            raise ForbiddenError(
+                message="You do not have permission to access this resource.",
+                code="INSUFFICIENT_ROLE",
+            )
+        return auth_ctx
 
     return _dependency
