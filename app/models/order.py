@@ -1,5 +1,6 @@
 """SQLAlchemy 2.x Order ORM model and lifecycle/payment enumerations."""
 
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -7,6 +8,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     CheckConstraint,
+    DateTime,
     Enum,
     ForeignKey,
     Index,
@@ -76,6 +78,13 @@ class Order(TimestampMixin, Base):
             name="idempotency_key_not_blank",
         ),
         Index("ix_orders_created_at", "created_at"),
+        Index(
+            "ix_orders_active_rider_assignments",
+            "assigned_rider_id",
+            postgresql_where=text(
+                "assigned_rider_id IS NOT NULL AND status IN ('READY', 'PICKED_UP')"
+            ),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -95,6 +104,16 @@ class Order(TimestampMixin, Base):
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
+    )
+    assigned_rider_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    assigned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
     status: Mapped[OrderStatus] = mapped_column(
         Enum(
@@ -156,4 +175,8 @@ class Order(TimestampMixin, Base):
     cancelled_by: Mapped["User | None"] = relationship(
         "User",
         foreign_keys=[cancelled_by_id],
+    )
+    assigned_rider: Mapped["User | None"] = relationship(
+        "User",
+        foreign_keys=[assigned_rider_id],
     )

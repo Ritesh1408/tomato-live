@@ -1,6 +1,7 @@
 """Shared pytest fixtures for unit and PostgreSQL-backed integration tests."""
 
 from collections.abc import AsyncIterator
+from decimal import Decimal
 import secrets
 from uuid import UUID, uuid4
 
@@ -18,8 +19,10 @@ from app.core.database import create_session_factory
 from app.core.redis import close_redis_client, create_redis_client
 from app.core.security import create_access_token, hash_password_async
 from app.main import create_app
+from app.models.dispatch import DispatchJob, RiderOffer
 from app.models.order import Order
 from app.models.payment_webhook_event import PaymentWebhookEvent
+from app.models.restaurant_profile import RestaurantProfile
 from app.models.rider_profile import RiderProfile
 from app.models.user import User, UserRole
 
@@ -153,6 +156,12 @@ async def db_engine(
 
             if order_ids:
                 await session.execute(
+                    delete(RiderOffer).where(RiderOffer.order_id.in_(order_ids))
+                )
+                await session.execute(
+                    delete(DispatchJob).where(DispatchJob.order_id.in_(order_ids))
+                )
+                await session.execute(
                     delete(PaymentWebhookEvent).where(
                         or_(
                             PaymentWebhookEvent.order_id.in_(order_ids),
@@ -219,6 +228,10 @@ def create_test_user(
         is_available: bool = True,
         capacity: int = 2,
         create_rider_profile: bool = True,
+        create_restaurant_profile: bool = True,
+        pickup_latitude: Decimal | None = None,
+        pickup_longitude: Decimal | None = None,
+        pickup_address: str | None = None,
     ) -> User:
         email = f"{test_email_prefix}-{label}-{uuid4().hex[:6]}@example.com"
         password_hash = await hash_password_async(password)
@@ -238,6 +251,15 @@ def create_test_user(
                         user_id=user.id,
                         is_available=is_available,
                         capacity=capacity,
+                    )
+                )
+            elif role == UserRole.RESTAURANT and create_restaurant_profile:
+                session.add(
+                    RestaurantProfile(
+                        user_id=user.id,
+                        pickup_latitude=pickup_latitude,
+                        pickup_longitude=pickup_longitude,
+                        pickup_address=pickup_address,
                     )
                 )
             await session.commit()

@@ -7,12 +7,16 @@ import json
 import logging
 from uuid import UUID
 
+from redis.exceptions import RedisError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import AppError, BadRequestError, ConflictError, NotFoundError
-from app.models.order import Order, OrderStatus
+from app.models.dispatch import DispatchJobStatus
+from app.models.order import Order, OrderStatus, PaymentStatus
 from app.models.user import User, UserRole
+from app.repositories.dispatch_queue import DispatchQueue
+from app.repositories.dispatch_repository import DispatchRepository, OfferRepository
 from app.repositories.order_repository import OrderRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.order import CreateOrderRequest, UpdateOrderStatusRequest
@@ -77,10 +81,18 @@ class OrderService:
         session: AsyncSession,
         orders: OrderRepository,
         users: UserRepository,
+        dispatch_jobs: DispatchRepository | None = None,
+        offers: OfferRepository | None = None,
+        dispatch_queue: DispatchQueue | None = None,
+        dispatch_max_attempts: int = 5,
     ) -> None:
         self._session = session
         self._orders = orders
         self._users = users
+        self._dispatch_jobs = dispatch_jobs
+        self._offers = offers
+        self._dispatch_queue = dispatch_queue
+        self._dispatch_max_attempts = dispatch_max_attempts
 
     async def create_order(
         self,
@@ -223,16 +235,94 @@ class OrderService:
             order.cancelled_by_id = actor_id
             order.cancellation_reason = payload.reason
 
+        created_job_id: UUID | None = None
+        if (
+            payload.status == OrderStatus.READY
+            and order.payment_status == PaymentStatus.PAID
+            and order.assigned_rider_id is None
+            and self._dispatch_jobs is not None
+        ):
+            job = await self._dispatch_jobs.create_job_idempotent(
+                order_id=captured_order_id,
+                max_attempts=self._dispatch_max_attempts,
+            )
+            if job is not None:
+                created_job_id = job.id
+                logger.info(
+                    "dispatch_job_created job_id=%s order_id=%s",
+                    job.id,
+                    captured_order_id,
+                )
+        elif payload.status in {
+            OrderStatus.CANCELLED,
+            OrderStatus.PICKED_UP,
+            OrderStatus.DELIVERED,
+        } and self._dispatch_jobs is not None:
+            job = await self._dispatch_jobs.get_by_order_id_for_update(captured_order_id)
+            if job is not None and job.status in {
+                DispatchJobStatus.PENDING,
+                DispatchJobStatus.AWAITING_OFFER,
+            }:
+                db_now = await self._dispatch_jobs.db_now()
+                if self._offers is not None:
+                    await self._offers.cancel_pending_offers_for_order(
+                        order_id=captured_order_id,
+                        now=db_now,
+                    )
+                job.status = (
+                    DispatchJobStatus.ASSIGNED
+                    if order.assigned_rider_id is not None and payload.status != OrderStatus.CANCELLED
+                    else DispatchJobStatus.CANCELLED
+                )
+                job.last_error = f"ORDER_{payload.status.value}"
+
         updated = await self._orders.flush_and_refresh(order)
         await self._session.commit()
+        updated_id = updated.id
+        updated_status_value = updated.status.value
+
+        # Best-effort fast-path publish; durable outbox relay recovers if Redis is down.
+        if (
+            created_job_id is not None
+            and self._dispatch_queue is not None
+            and self._dispatch_queue.is_configured
+        ):
+            try:
+                await self._dispatch_queue.ensure_group()
+                await self._dispatch_queue.publish(
+                    dispatch_job_id=created_job_id,
+                    order_id=captured_order_id,
+                )
+            except (RedisError, OSError, TimeoutError) as exc:
+                logger.warning(
+                    "dispatch_fast_publish_failed order_id=%s error_type=%s",
+                    captured_order_id,
+                    type(exc).__name__,
+                )
+            else:
+                if self._dispatch_jobs is not None:
+                    try:
+                        committed_job = await self._dispatch_jobs.get_by_order_id_for_update(
+                            captured_order_id
+                        )
+                        if (
+                            committed_job is not None
+                            and committed_job.status == DispatchJobStatus.PENDING
+                            and committed_job.published_at is None
+                        ):
+                            committed_job.published_at = await self._dispatch_jobs.db_now()
+                        await self._session.commit()
+                    except Exception:  # noqa: BLE001
+                        await self._session.rollback()
+                        updated = await self._orders.get_by_id(updated_id) or updated
 
         logger.info(
             "order_status_updated order_id=%s actor_id=%s role=%s from_status=%s to_status=%s",
-            updated.id,
+            updated_id,
             actor_id,
             actor_role,
             previous_status.value,
-            updated.status.value,
+            updated_status_value,
         )
         return updated
 

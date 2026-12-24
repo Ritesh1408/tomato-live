@@ -71,6 +71,8 @@ class OrderResponse(BaseModel):
     delivery_latitude: Decimal
     delivery_longitude: Decimal
     idempotency_key: str
+    assigned_rider_id: UUID | None = None
+    assigned_at: datetime | None = None
     cancelled_by_id: UUID | None = None
     cancellation_reason: str | None = None
     created_at: datetime

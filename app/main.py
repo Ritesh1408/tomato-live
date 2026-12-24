@@ -1,7 +1,8 @@
 """FastAPI application entry point and ASGI middleware wiring."""
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import logging
 import re
 import time
@@ -19,6 +20,7 @@ from app.core.database import create_db_engine, create_session_factory, dispose_
 from app.core.logging import configure_logging, request_id_var
 from app.core.redis import close_redis_client, create_redis_client
 from app.core.security import warm_password_hasher
+from app.workers.dispatch_worker import DispatchWorker
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("app.access")
@@ -105,6 +107,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     else:
         logger.warning("REDIS_URL is not configured; Redis readiness will report unconfigured.")
 
+    worker_stop_event: asyncio.Event | None = None
+    worker_task: asyncio.Task[None] | None = None
+    if (
+        settings.dispatch_worker_enabled
+        and app.state.db_session_factory is not None
+        and app.state.redis_client is not None
+        and app.state.dispatch_worker_task is None
+    ):
+        worker_stop_event = asyncio.Event()
+        worker = DispatchWorker(
+            session_factory=app.state.db_session_factory,
+            redis_client=app.state.redis_client,
+            settings=settings,
+        )
+        worker_task = asyncio.create_task(
+            worker.run_forever(worker_stop_event),
+            name="dispatch-worker",
+        )
+        app.state.dispatch_worker_task = worker_task
+    elif settings.dispatch_worker_enabled:
+        logger.warning(
+            "DISPATCH_WORKER_ENABLED is true, but PostgreSQL or Redis is unconfigured; worker not started."
+        )
+
     logger.info(
         "Started %s v%s (env=%s)",
         settings.app_name,
@@ -115,6 +141,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        if worker_stop_event is not None and worker_task is not None:
+            worker_stop_event.set()
+            try:
+                await asyncio.wait_for(worker_task, timeout=5.0)
+            except TimeoutError:
+                worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker_task
+            app.state.dispatch_worker_task = None
+
         redis_client = app.state.redis_client
         db_engine = app.state.db_engine
         app.state.redis_client = None
@@ -150,6 +186,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.db_engine = None
     application.state.db_session_factory = None
     application.state.redis_client = None
+    application.state.dispatch_worker_task = None
 
     register_exception_handlers(application)
 

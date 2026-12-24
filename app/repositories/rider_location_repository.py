@@ -1,14 +1,46 @@
 """Async Redis GEO, last-seen ZSET, and metadata repository for rider locations."""
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
+import logging
+import math
 from uuid import UUID
 
 from redis.asyncio import Redis
 from redis.exceptions import WatchError
 
+logger = logging.getLogger(__name__)
+
 # Redis GEOADD uses Web Mercator (EPSG:900913) and rejects latitudes outside +-85.05112878.
 REDIS_GEO_MAX_LATITUDE = 85.05112878
+_EARTH_RADIUS_KM = 6371.0088
+DEFAULT_DISPATCH_INITIAL_BATCH = 50
+DEFAULT_DISPATCH_MAX_TOTAL_CANDIDATES = 5000
+
+
+@dataclass(frozen=True, slots=True)
+class NearbyRiderCandidate:
+    """Candidate rider returned from Redis GEO with verified last-seen freshness."""
+
+    rider_id: UUID
+    distance_km: float
+    last_seen_epoch: float
+    lat: float
+    lng: float
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Compute great-circle distance in kilometers between two WGS-84 points."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lng2 - lng1)
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    )
+    return 2.0 * _EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,3 +211,153 @@ class RiderLocationRepository:
             return None
         lng, lat = positions[0]
         return float(lng), float(lat)
+
+    async def iter_nearby_fresh_rider_batches(
+        self,
+        *,
+        lat: float,
+        lng: float,
+        radius_km: float,
+        now_epoch: float,
+        freshness_seconds: int = 60,
+        initial_batch_size: int = DEFAULT_DISPATCH_INITIAL_BATCH,
+        growth_factor: int = 4,
+        max_total_candidates: int = DEFAULT_DISPATCH_MAX_TOTAL_CANDIDATES,
+    ) -> AsyncIterator[list[NearbyRiderCandidate]]:
+        """Yield fresh nearby rider batches using Redis 5.0-compatible escalating `GEORADIUS`.
+
+        Redis 5.0 `GEORADIUS` lacks an OFFSET clause, so this method expands `COUNT`
+        iteratively (`50 -> 200 -> 800 -> 3200 -> cap`) while deduplicating previously
+        inspected members so only newly discovered riders are pipelined per ring.
+        Stops immediately once the caller breaks or the radius is exhausted, and bounds
+        total memory via `max_total_candidates`.
+
+        Does NOT trust cached `is_available` or `capacity` fields from Redis; callers
+        must confirm eligibility and capacity against PostgreSQL.
+        """
+        if self._redis is None:
+            raise RuntimeError("Redis client is not configured.")
+
+        safe_max = max(1, max_total_candidates)
+        current_count = max(1, min(initial_batch_size, safe_max))
+        safe_growth = max(2, growth_factor)
+        geo_lat = clamp_latitude_for_redis_geo(lat)
+        is_polar_origin = abs(lat) > REDIS_GEO_MAX_LATITUDE
+        seen_members: set[str] = set()
+
+        while True:
+            # Redis 5.0 supports GEORADIUS (GEOSEARCH requires Redis 6.2+).
+            raw_results = await self._redis.georadius(
+                self.locations_key,
+                lng,
+                geo_lat,
+                radius_km,
+                unit="km",
+                withdist=True,
+                sort="ASC",
+                count=current_count,
+            )
+            if not raw_results:
+                return
+
+            new_members: list[tuple[UUID, str, float]] = []
+            for entry in raw_results:
+                raw_member, raw_dist = entry
+                member_str = str(raw_member)
+                if member_str in seen_members:
+                    continue
+                seen_members.add(member_str)
+                try:
+                    rider_id = UUID(member_str)
+                    distance_km = float(raw_dist)
+                except (TypeError, ValueError):
+                    continue
+                new_members.append((rider_id, member_str, distance_km))
+
+            if new_members:
+                async with self._redis.pipeline(transaction=False) as pipe:
+                    for rider_id, member, _dist in new_members:
+                        pipe.zscore(self.last_seen_key, member)
+                        pipe.hgetall(self.meta_key(rider_id))
+                    pipe_results = await pipe.execute()
+
+                batch: list[NearbyRiderCandidate] = []
+                for idx, (rider_id, _member, geo_dist_km) in enumerate(new_members):
+                    zset_score = pipe_results[idx * 2]
+                    meta = pipe_results[idx * 2 + 1]
+                    if (
+                        zset_score is None
+                        or not meta
+                        or "lat" not in meta
+                        or "lng" not in meta
+                    ):
+                        continue
+
+                    try:
+                        last_seen_epoch = float(zset_score)
+                        meta_lat = float(meta["lat"])
+                        meta_lng = float(meta["lng"])
+                    except (TypeError, ValueError):
+                        continue
+
+                    age_seconds = now_epoch - last_seen_epoch
+                    if age_seconds < -5.0 or age_seconds > float(freshness_seconds):
+                        continue
+
+                    distance_km = (
+                        haversine_km(lat, lng, meta_lat, meta_lng)
+                        if (is_polar_origin or abs(meta_lat) > REDIS_GEO_MAX_LATITUDE)
+                        else geo_dist_km
+                    )
+                    if distance_km > radius_km:
+                        continue
+
+                    batch.append(
+                        NearbyRiderCandidate(
+                            rider_id=rider_id,
+                            distance_km=round(distance_km, 3),
+                            last_seen_epoch=last_seen_epoch,
+                            lat=meta_lat,
+                            lng=meta_lng,
+                        )
+                    )
+
+                if batch:
+                    batch.sort(key=lambda item: (item.distance_km, str(item.rider_id)))
+                    yield batch
+
+            if len(raw_results) < current_count:
+                return
+            if current_count >= safe_max:
+                logger.warning(
+                    "dispatch_geo_candidate_cap_reached radius_km=%s cap=%s",
+                    radius_km,
+                    safe_max,
+                )
+                return
+            current_count = min(current_count * safe_growth, safe_max)
+
+    async def find_nearby_fresh_riders(
+        self,
+        *,
+        lat: float,
+        lng: float,
+        radius_km: float,
+        now_epoch: float,
+        freshness_seconds: int = 60,
+        max_candidates: int = DEFAULT_DISPATCH_MAX_TOTAL_CANDIDATES,
+    ) -> list[NearbyRiderCandidate]:
+        """Return fresh nearby riders up to `max_candidates` using escalating `GEORADIUS`."""
+        candidates: list[NearbyRiderCandidate] = []
+        async for batch in self.iter_nearby_fresh_rider_batches(
+            lat=lat,
+            lng=lng,
+            radius_km=radius_km,
+            now_epoch=now_epoch,
+            freshness_seconds=freshness_seconds,
+            initial_batch_size=min(DEFAULT_DISPATCH_INITIAL_BATCH, max_candidates),
+            max_total_candidates=max_candidates,
+        ):
+            candidates.extend(batch)
+        candidates.sort(key=lambda item: (item.distance_km, str(item.rider_id)))
+        return candidates

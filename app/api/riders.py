@@ -5,10 +5,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_rider_service, require_roles
+from app.api.deps import get_dispatch_service, get_rider_service, require_roles
 from app.api.errors import default_error_responses
 from app.models.user import User, UserRole
+from app.schemas.dispatch import AcceptOfferResponse, RiderOfferResponse
 from app.schemas.rider import RiderLocationResponse, UpdateRiderLocationRequest
+from app.services.dispatch_service import DispatchService
 from app.services.rider_service import RiderService
 
 router = APIRouter(prefix="/api/riders", tags=["Riders"])
@@ -39,5 +41,53 @@ async def update_rider_location(
     return await rider_service.update_location(
         rider_id=id,
         payload=payload,
+        actor=current_user,
+    )
+
+
+@router.get(
+    "/{id}/offers",
+    response_model=list[RiderOfferResponse],
+    responses=default_error_responses(401, 403, 422),
+    summary="List rider delivery offers",
+    description=(
+        "Returns delivery offers (PENDING, ACCEPTED, EXPIRED, REJECTED, CANCELLED) "
+        "for the authenticated RIDER (own offers only) or ADMIN. "
+        "Does not expose customer PII."
+    ),
+)
+async def list_rider_offers(
+    id: UUID,
+    current_user: Annotated[User, Depends(require_roles(UserRole.RIDER, UserRole.ADMIN))],
+    dispatch_service: Annotated[DispatchService, Depends(get_dispatch_service)],
+) -> list[RiderOfferResponse]:
+    """Delegate authorized rider offer listing to DispatchService."""
+    return await dispatch_service.list_rider_offers(
+        rider_id=id,
+        actor=current_user,
+    )
+
+
+@router.post(
+    "/{id}/offers/{offerId}/accept",
+    response_model=AcceptOfferResponse,
+    responses=default_error_responses(401, 403, 404, 409, 422),
+    summary="Accept a pending rider offer",
+    description=(
+        "Atomically accepts an active, unexpired PENDING offer for the authenticated RIDER. "
+        "Validates order eligibility, rider availability, and capacity under PostgreSQL row locks. "
+        "Assigns `assigned_rider_id` on the order while keeping `order.status == READY` until pickup."
+    ),
+)
+async def accept_rider_offer(
+    id: UUID,
+    offerId: UUID,
+    current_user: Annotated[User, Depends(require_roles(UserRole.RIDER))],
+    dispatch_service: Annotated[DispatchService, Depends(get_dispatch_service)],
+) -> AcceptOfferResponse:
+    """Delegate atomic, race-safe offer acceptance to DispatchService."""
+    return await dispatch_service.accept_offer(
+        rider_id=id,
+        offer_id=offerId,
         actor=current_user,
     )

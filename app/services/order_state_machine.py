@@ -39,7 +39,6 @@ CANCELLABLE_STATES_BY_ROLE: dict[UserRole, frozenset[OrderStatus]] = {
     }),
 }
 
-# No rider assignment model exists in Phase 2; fail closed until dispatch is implemented.
 def can_view_order(order: Order, actor: User) -> bool:
     """Return True if the authenticated actor is permitted to read the order."""
     if actor.role == UserRole.ADMIN:
@@ -49,7 +48,7 @@ def can_view_order(order: Order, actor: User) -> bool:
     if actor.role == UserRole.RESTAURANT:
         return order.restaurant_id == actor.id
     if actor.role == UserRole.RIDER:
-        return False
+        return order.assigned_rider_id is not None and order.assigned_rider_id == actor.id
     return False
 
 
@@ -79,7 +78,9 @@ def validate_order_transition(
             message="You do not have access to this order.",
             code="ORDER_ACCESS_DENIED",
         )
-    if actor.role == UserRole.RIDER:
+    if actor.role == UserRole.RIDER and (
+        order.assigned_rider_id is None or order.assigned_rider_id != actor.id
+    ):
         raise ForbiddenError(
             message="You are not assigned to this order.",
             code="ORDER_ACCESS_DENIED",

@@ -11,17 +11,22 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.api.errors import ForbiddenError, ServiceUnavailableError, UnauthorizedError
 from app.core.config import Settings
 from app.models.user import User, UserRole
+from app.repositories.dispatch_queue import DispatchQueue
+from app.repositories.dispatch_repository import DispatchRepository, OfferRepository
 from app.repositories.order_repository import OrderRepository
 from app.repositories.payment_webhook_event_repository import (
     PaymentWebhookEventRepository,
 )
+from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
+from app.services.dispatch_service import DispatchService
 from app.services.health_service import HealthService
 from app.services.order_service import OrderService
 from app.services.payment_service import PaymentService
+from app.services.restaurant_service import RestaurantService
 from app.services.rider_service import RiderService
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -95,6 +100,13 @@ def get_rider_repository(
     return RiderRepository(session)
 
 
+def get_restaurant_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> RestaurantRepository:
+    """Provide a request-scoped RestaurantRepository."""
+    return RestaurantRepository(session)
+
+
 def get_rider_location_repository(
     request: Request,
     settings: Annotated[Settings, Depends(get_app_settings)],
@@ -108,6 +120,7 @@ def get_auth_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     users: Annotated[UserRepository, Depends(get_user_repository)],
     riders: Annotated[RiderRepository, Depends(get_rider_repository)],
+    restaurants: Annotated[RestaurantRepository, Depends(get_restaurant_repository)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> AuthService:
     """Provide a request-scoped AuthService."""
@@ -115,17 +128,53 @@ def get_auth_service(
         session=session,
         users=users,
         riders=riders,
+        restaurants=restaurants,
         settings=settings,
     )
+
+
+def get_dispatch_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> DispatchRepository:
+    """Provide a request-scoped DispatchRepository."""
+    return DispatchRepository(session)
+
+
+def get_offer_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> OfferRepository:
+    """Provide a request-scoped OfferRepository."""
+    return OfferRepository(session)
+
+
+def get_dispatch_queue(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> DispatchQueue:
+    """Provide a DispatchQueue bound to the shared app Redis client."""
+    client: Redis | None = request.app.state.redis_client
+    return DispatchQueue(client, key_prefix=settings.redis_key_prefix)
 
 
 def get_order_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     orders: Annotated[OrderRepository, Depends(get_order_repository)],
     users: Annotated[UserRepository, Depends(get_user_repository)],
+    dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
+    offers: Annotated[OfferRepository, Depends(get_offer_repository)],
+    dispatch_queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> OrderService:
     """Provide a request-scoped OrderService."""
-    return OrderService(session=session, orders=orders, users=users)
+    return OrderService(
+        session=session,
+        orders=orders,
+        users=users,
+        dispatch_jobs=dispatch_jobs,
+        offers=offers,
+        dispatch_queue=dispatch_queue,
+        dispatch_max_attempts=settings.dispatch_max_attempts,
+    )
 
 
 def get_payment_webhook_event_repository(
@@ -162,6 +211,48 @@ def get_rider_service(
     return RiderService(
         riders=riders,
         locations=locations,
+        settings=settings,
+    )
+
+
+def get_restaurant_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    restaurants: Annotated[RestaurantRepository, Depends(get_restaurant_repository)],
+    orders: Annotated[OrderRepository, Depends(get_order_repository)],
+    dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
+    dispatch_queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
+) -> RestaurantService:
+    """Provide a request-scoped RestaurantService."""
+    return RestaurantService(
+        session=session,
+        restaurants=restaurants,
+        orders=orders,
+        dispatch_jobs=dispatch_jobs,
+        dispatch_queue=dispatch_queue,
+    )
+
+
+def get_dispatch_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orders: Annotated[OrderRepository, Depends(get_order_repository)],
+    riders: Annotated[RiderRepository, Depends(get_rider_repository)],
+    restaurants: Annotated[RestaurantRepository, Depends(get_restaurant_repository)],
+    locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
+    dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
+    offers: Annotated[OfferRepository, Depends(get_offer_repository)],
+    queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> DispatchService:
+    """Provide a request-scoped DispatchService."""
+    return DispatchService(
+        session=session,
+        orders=orders,
+        riders=riders,
+        restaurants=restaurants,
+        locations=locations,
+        dispatch_jobs=dispatch_jobs,
+        offers=offers,
+        queue=queue,
         settings=settings,
     )
 

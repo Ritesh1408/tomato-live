@@ -15,8 +15,10 @@ from app.core.security import (
     verify_dummy_password_async,
     verify_password_async,
 )
+from app.models.restaurant_profile import RestaurantProfile
 from app.models.rider_profile import RiderProfile
 from app.models.user import User, UserRole
+from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_repository import RiderRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse, UserResponse
@@ -44,11 +46,13 @@ class AuthService:
         session: AsyncSession,
         users: UserRepository,
         riders: RiderRepository | None = None,
+        restaurants: RestaurantRepository | None = None,
         settings: Settings,
     ) -> None:
         self._session = session
         self._users = users
         self._riders = riders
+        self._restaurants = restaurants
         self._settings = settings
 
     async def register(self, payload: RegisterRequest) -> User:
@@ -88,6 +92,13 @@ class AuthService:
                     await self._riders.create_profile(profile)
                 else:
                     self._session.add(profile)
+                    await self._session.flush()
+            elif created.role == UserRole.RESTAURANT:
+                restaurant_profile = RestaurantProfile(user_id=created.id)
+                if self._restaurants is not None:
+                    await self._restaurants.create_profile(restaurant_profile)
+                else:
+                    self._session.add(restaurant_profile)
                     await self._session.flush()
             await self._session.commit()
         except IntegrityError as exc:

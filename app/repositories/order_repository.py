@@ -3,7 +3,7 @@
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,7 +24,12 @@ class OrderRepository:
 
     async def get_by_id_for_update(self, order_id: UUID) -> Order | None:
         """Fetch an order with a row-level `FOR UPDATE` lock for atomic transitions."""
-        stmt = select(Order).where(Order.id == order_id).with_for_update()
+        stmt = (
+            select(Order)
+            .where(Order.id == order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -84,3 +89,34 @@ class OrderRepository:
         await self._session.flush()
         await self._session.refresh(order)
         return order
+
+    async def count_active_assignments_for_rider(self, rider_id: UUID) -> int:
+        """Count active assigned orders (`READY` or `PICKED_UP`) for one rider."""
+        stmt = select(func.count(Order.id)).where(
+            Order.assigned_rider_id == rider_id,
+            Order.status.in_((OrderStatus.READY, OrderStatus.PICKED_UP)),
+        )
+        result = await self._session.execute(stmt)
+        return int(result.scalar_one())
+
+    async def count_active_assignments_by_riders(
+        self,
+        rider_ids: list[UUID],
+    ) -> dict[UUID, int]:
+        """Batch-count active assigned orders (`READY` or `PICKED_UP`) per rider."""
+        if not rider_ids:
+            return {}
+        stmt = (
+            select(Order.assigned_rider_id, func.count(Order.id))
+            .where(
+                Order.assigned_rider_id.in_(rider_ids),
+                Order.status.in_((OrderStatus.READY, OrderStatus.PICKED_UP)),
+            )
+            .group_by(Order.assigned_rider_id)
+        )
+        result = await self._session.execute(stmt)
+        return {
+            rider_id: int(count)
+            for rider_id, count in result.all()
+            if rider_id is not None
+        }

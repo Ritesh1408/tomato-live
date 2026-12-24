@@ -12,6 +12,7 @@ from app.models.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.models.order import Order
+    from app.models.restaurant_profile import RestaurantProfile
     from app.models.rider_profile import RiderProfile
 
 
@@ -78,6 +79,11 @@ class User(TimestampMixin, Base):
     )
     rider_profile: Mapped["RiderProfile | None"] = relationship(
         "RiderProfile",
+        back_populates="user",
+        uselist=False,
+    )
+    restaurant_profile: Mapped["RestaurantProfile | None"] = relationship(
+        "RestaurantProfile",
         back_populates="user",
         uselist=False,
     )
