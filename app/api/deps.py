@@ -15,11 +15,14 @@ from app.repositories.order_repository import OrderRepository
 from app.repositories.payment_webhook_event_repository import (
     PaymentWebhookEventRepository,
 )
+from app.repositories.rider_location_repository import RiderLocationRepository
+from app.repositories.rider_repository import RiderRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
 from app.services.health_service import HealthService
 from app.services.order_service import OrderService
 from app.services.payment_service import PaymentService
+from app.services.rider_service import RiderService
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -85,13 +88,35 @@ def get_order_repository(
     return OrderRepository(session)
 
 
+def get_rider_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> RiderRepository:
+    """Provide a request-scoped RiderRepository."""
+    return RiderRepository(session)
+
+
+def get_rider_location_repository(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> RiderLocationRepository:
+    """Provide a RiderLocationRepository bound to the shared app Redis client."""
+    client: Redis | None = request.app.state.redis_client
+    return RiderLocationRepository(client, key_prefix=settings.redis_key_prefix)
+
+
 def get_auth_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     users: Annotated[UserRepository, Depends(get_user_repository)],
+    riders: Annotated[RiderRepository, Depends(get_rider_repository)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> AuthService:
     """Provide a request-scoped AuthService."""
-    return AuthService(session=session, users=users, settings=settings)
+    return AuthService(
+        session=session,
+        users=users,
+        riders=riders,
+        settings=settings,
+    )
 
 
 def get_order_service(
@@ -124,6 +149,19 @@ def get_payment_service(
         session=session,
         orders=orders,
         events=events,
+        settings=settings,
+    )
+
+
+def get_rider_service(
+    riders: Annotated[RiderRepository, Depends(get_rider_repository)],
+    locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> RiderService:
+    """Provide a request-scoped RiderService."""
+    return RiderService(
+        riders=riders,
+        locations=locations,
         settings=settings,
     )
 

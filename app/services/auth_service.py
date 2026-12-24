@@ -15,7 +15,9 @@ from app.core.security import (
     verify_dummy_password_async,
     verify_password_async,
 )
+from app.models.rider_profile import RiderProfile
 from app.models.user import User, UserRole
+from app.repositories.rider_repository import RiderRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse, UserResponse
 
@@ -41,10 +43,12 @@ class AuthService:
         *,
         session: AsyncSession,
         users: UserRepository,
+        riders: RiderRepository | None = None,
         settings: Settings,
     ) -> None:
         self._session = session
         self._users = users
+        self._riders = riders
         self._settings = settings
 
     async def register(self, payload: RegisterRequest) -> User:
@@ -74,6 +78,17 @@ class AuthService:
 
         try:
             created = await self._users.create(user)
+            if created.role == UserRole.RIDER:
+                profile = RiderProfile(
+                    user_id=created.id,
+                    is_available=True,
+                    capacity=self._settings.default_rider_capacity,
+                )
+                if self._riders is not None:
+                    await self._riders.create_profile(profile)
+                else:
+                    self._session.add(profile)
+                    await self._session.flush()
             await self._session.commit()
         except IntegrityError as exc:
             await self._session.rollback()

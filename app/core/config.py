@@ -50,8 +50,13 @@ class Settings(BaseSettings):
 
     # Redis (no hardcoded credentials; required in staging/production)
     redis_url: SecretStr | None = None
+    redis_key_prefix: str = Field(default="tomato", min_length=1, max_length=64)
     redis_max_connections: int = Field(default=20, ge=1, le=500)
     redis_socket_timeout_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
+
+    # Rider location and availability
+    rider_location_freshness_seconds: int = Field(default=60, ge=1, le=3600)
+    default_rider_capacity: int = Field(default=2, ge=1, le=20)
 
     # Health check probes
     health_check_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
@@ -140,6 +145,19 @@ class Settings(BaseSettings):
             return None
         if not cleaned.startswith(_REDIS_PREFIXES):
             raise ValueError("REDIS_URL must use the 'redis://' or 'rediss://' scheme.")
+        return cleaned
+
+    @field_validator("redis_key_prefix")
+    @classmethod
+    def _validate_redis_key_prefix(cls, value: str) -> str:
+        """Trim trailing colons and reject blank Redis key prefixes."""
+        cleaned = value.strip().rstrip(":")
+        if not cleaned:
+            raise ValueError("REDIS_KEY_PREFIX must not be blank.")
+        if any(ord(ch) < 33 or ord(ch) > 126 for ch in cleaned):
+            raise ValueError(
+                "REDIS_KEY_PREFIX must contain only printable non-whitespace ASCII characters."
+            )
         return cleaned
 
     @field_validator("jwt_issuer")

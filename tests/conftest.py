@@ -11,12 +11,16 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from redis.asyncio import Redis
+
 from app.core.config import Settings, get_settings
 from app.core.database import create_session_factory
+from app.core.redis import close_redis_client, create_redis_client
 from app.core.security import create_access_token, hash_password_async
 from app.main import create_app
 from app.models.order import Order
 from app.models.payment_webhook_event import PaymentWebhookEvent
+from app.models.rider_profile import RiderProfile
 from app.models.user import User, UserRole
 
 
@@ -68,8 +72,14 @@ def webhook_secret() -> str:
 
 
 @pytest.fixture
-def db_settings(webhook_secret: str) -> Settings:
-    """Build isolated Settings backed by the configured local PostgreSQL URL."""
+def test_redis_prefix() -> str:
+    """Return an isolated Redis key prefix deleted cleanly after each test."""
+    return f"tomato:test:{uuid4().hex[:12]}"
+
+
+@pytest.fixture
+def db_settings(webhook_secret: str, test_redis_prefix: str) -> Settings:
+    """Build isolated Settings backed by the configured local PostgreSQL and Redis URLs."""
     base = get_settings()
     if base.database_url is None:
         pytest.skip("DATABASE_URL is not configured for PostgreSQL integration tests.")
@@ -80,12 +90,37 @@ def db_settings(webhook_secret: str) -> Settings:
         log_level="INFO",
         log_format="text",
         database_url=base.database_url,
+        redis_url=base.redis_url,
+        redis_key_prefix=test_redis_prefix,
         jwt_secret_key=secrets.token_urlsafe(48),
         jwt_access_token_expire_minutes=60,
         jwt_issuer="tomato-live-test",
         payment_webhook_secret=webhook_secret,
         payment_webhook_tolerance_seconds=300,
     )
+
+
+@pytest.fixture
+async def db_redis_client(
+    db_settings: Settings,
+    test_redis_prefix: str,
+) -> AsyncIterator[Redis | None]:
+    """Provide a per-test async Redis client that cleans up only its isolated prefix keys."""
+    if db_settings.redis_url is None:
+        yield None
+        return
+    client = create_redis_client(db_settings)
+    try:
+        yield client
+    finally:
+        try:
+            keys_to_delete: list[str] = []
+            async for key in client.scan_iter(match=f"{test_redis_prefix}:*"):
+                keys_to_delete.append(key)
+            if keys_to_delete:
+                await client.delete(*keys_to_delete)
+        finally:
+            await close_redis_client(client)
 
 
 @pytest.fixture
@@ -150,11 +185,13 @@ def db_app(
     db_settings: Settings,
     db_engine: AsyncEngine,
     db_session_factory: async_sessionmaker[AsyncSession],
+    db_redis_client: Redis | None,
 ) -> FastAPI:
-    """Create a FastAPI app attached directly to the per-test PostgreSQL engine."""
+    """Create a FastAPI app attached directly to the per-test PostgreSQL and Redis instances."""
     application = create_app(db_settings)
     application.state.db_engine = db_engine
     application.state.db_session_factory = db_session_factory
+    application.state.redis_client = db_redis_client
     return application
 
 
@@ -179,6 +216,9 @@ def create_test_user(
         label: str = "user",
         password: str = "StrongPass!123",
         is_active: bool = True,
+        is_available: bool = True,
+        capacity: int = 2,
+        create_rider_profile: bool = True,
     ) -> User:
         email = f"{test_email_prefix}-{label}-{uuid4().hex[:6]}@example.com"
         password_hash = await hash_password_async(password)
@@ -191,6 +231,15 @@ def create_test_user(
         )
         async with db_session_factory() as session:
             session.add(user)
+            await session.flush()
+            if role == UserRole.RIDER and create_rider_profile:
+                session.add(
+                    RiderProfile(
+                        user_id=user.id,
+                        is_available=is_available,
+                        capacity=capacity,
+                    )
+                )
             await session.commit()
             await session.refresh(user)
             return user

@@ -12,6 +12,7 @@ from app.models.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.models.order import Order
+    from app.models.rider_profile import RiderProfile
 
 
 class UserRole(StrEnum):
@@ -74,4 +75,9 @@ class User(TimestampMixin, Base):
         "Order",
         foreign_keys="Order.restaurant_id",
         back_populates="restaurant",
+    )
+    rider_profile: Mapped["RiderProfile | None"] = relationship(
+        "RiderProfile",
+        back_populates="user",
+        uselist=False,
     )

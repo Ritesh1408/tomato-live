@@ -1,0 +1,201 @@
+"""Service encapsulating rider location updates and 60-second availability semantics."""
+
+from datetime import datetime, timezone
+import logging
+from uuid import UUID
+
+from redis.exceptions import RedisError
+
+from app.api.errors import ForbiddenError, NotFoundError, ServiceUnavailableError
+from app.core.config import Settings
+from app.models.user import User, UserRole
+from app.repositories.rider_location_repository import RiderLocationRepository
+from app.repositories.rider_repository import RiderRepository
+from app.schemas.rider import (
+    RiderAvailabilityStatus,
+    RiderLocationResponse,
+    UpdateRiderLocationRequest,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def evaluate_rider_online_status(
+    *,
+    is_available: bool,
+    last_seen_epoch: float | None,
+    now_epoch: float,
+    freshness_seconds: int = 60,
+) -> bool:
+    """Compute effective online status from preference and Redis last-seen freshness.
+
+    Boundary rule: a rider with `is_available=True` and a location whose age is
+    `<= freshness_seconds` (default 60.0s) is considered online; any age
+    `> freshness_seconds` or a missing location is effectively offline.
+    """
+    if not is_available or last_seen_epoch is None:
+        return False
+    age_seconds = now_epoch - last_seen_epoch
+    if age_seconds < -5.0:
+        return False
+    return age_seconds <= float(freshness_seconds)
+
+
+class RiderService:
+    """Coordinates rider location writes to Redis and effective availability reads."""
+
+    def __init__(
+        self,
+        *,
+        riders: RiderRepository,
+        locations: RiderLocationRepository,
+        settings: Settings,
+    ) -> None:
+        self._riders = riders
+        self._locations = locations
+        self._settings = settings
+
+    async def update_location(
+        self,
+        *,
+        rider_id: UUID,
+        payload: UpdateRiderLocationRequest,
+        actor: User,
+        now: datetime | None = None,
+    ) -> RiderLocationResponse:
+        """Authorize caller, verify rider profile, and store GPS update atomically in Redis."""
+        if actor.role == UserRole.RIDER and actor.id != rider_id:
+            raise ForbiddenError(
+                message="You cannot update another rider's location.",
+                code="RIDER_ACCESS_DENIED",
+            )
+        if actor.role not in {UserRole.RIDER, UserRole.ADMIN}:
+            raise ForbiddenError(
+                message="You do not have permission to update rider locations.",
+                code="INSUFFICIENT_ROLE",
+            )
+
+        profile = await self._riders.get_active_profile_by_user_id(rider_id)
+        if profile is None:
+            raise NotFoundError(
+                message="Rider profile not found.",
+                code="RIDER_NOT_FOUND",
+            )
+
+        if not self._locations.is_configured:
+            raise ServiceUnavailableError(
+                message="Rider location service is not configured.",
+                code="REDIS_UNCONFIGURED",
+            )
+
+        recorded_at = now.astimezone(timezone.utc) if now is not None else datetime.now(tz=timezone.utc)
+        is_available = profile.is_available
+        capacity = profile.capacity
+
+        try:
+            await self._locations.update_location(
+                rider_id=rider_id,
+                lat=payload.lat,
+                lng=payload.lng,
+                recorded_at=recorded_at,
+                is_available=is_available,
+                capacity=capacity,
+                accuracy=payload.accuracy,
+            )
+        except (RedisError, OSError, TimeoutError) as exc:
+            # Never log Redis URLs, credentials, raw driver errors, or GPS coordinates.
+            logger.error(
+                "rider_location_store_failed rider_id=%s error_type=%s",
+                rider_id,
+                type(exc).__name__,
+            )
+            raise ServiceUnavailableError(
+                message="Rider location service is temporarily unavailable.",
+                code="LOCATION_STORE_UNAVAILABLE",
+            ) from exc
+
+        is_online = evaluate_rider_online_status(
+            is_available=is_available,
+            last_seen_epoch=recorded_at.timestamp(),
+            now_epoch=recorded_at.timestamp(),
+            freshness_seconds=self._settings.rider_location_freshness_seconds,
+        )
+        logger.info(
+            "rider_location_updated rider_id=%s actor_id=%s role=%s is_available=%s is_online=%s",
+            rider_id,
+            actor.id,
+            actor.role.value,
+            is_available,
+            is_online,
+        )
+        return RiderLocationResponse(
+            rider_id=rider_id,
+            lat=payload.lat,
+            lng=payload.lng,
+            accuracy=payload.accuracy,
+            recorded_at=recorded_at,
+            is_available=is_available,
+            is_online=is_online,
+            freshness_seconds=self._settings.rider_location_freshness_seconds,
+        )
+
+    async def get_effective_availability(
+        self,
+        *,
+        rider_id: UUID,
+        now: datetime | None = None,
+    ) -> RiderAvailabilityStatus:
+        """Evaluate a rider's effective online status from DB preference and Redis freshness."""
+        profile = await self._riders.get_active_profile_by_user_id(rider_id)
+        if profile is None:
+            raise NotFoundError(
+                message="Rider profile not found.",
+                code="RIDER_NOT_FOUND",
+            )
+
+        if not self._locations.is_configured:
+            raise ServiceUnavailableError(
+                message="Rider location service is not configured.",
+                code="REDIS_UNCONFIGURED",
+            )
+
+        try:
+            snapshot = await self._locations.get_location_snapshot(rider_id)
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.error(
+                "rider_location_read_failed rider_id=%s error_type=%s",
+                rider_id,
+                type(exc).__name__,
+            )
+            raise ServiceUnavailableError(
+                message="Rider location service is temporarily unavailable.",
+                code="LOCATION_STORE_UNAVAILABLE",
+            ) from exc
+
+        now_epoch = (
+            now.astimezone(timezone.utc).timestamp()
+            if now is not None
+            else datetime.now(tz=timezone.utc).timestamp()
+        )
+        last_seen_epoch = snapshot.last_seen_epoch if snapshot is not None else None
+        is_online = evaluate_rider_online_status(
+            is_available=profile.is_available,
+            last_seen_epoch=last_seen_epoch,
+            now_epoch=now_epoch,
+            freshness_seconds=self._settings.rider_location_freshness_seconds,
+        )
+        last_seen_at = (
+            datetime.fromtimestamp(last_seen_epoch, tz=timezone.utc)
+            if last_seen_epoch is not None
+            else None
+        )
+        return RiderAvailabilityStatus(
+            rider_id=rider_id,
+            is_available=profile.is_available,
+            has_location=snapshot is not None,
+            is_online=is_online,
+            last_seen_at=last_seen_at,
+            lat=snapshot.lat if snapshot is not None else None,
+            lng=snapshot.lng if snapshot is not None else None,
+            capacity=profile.capacity,
+        )

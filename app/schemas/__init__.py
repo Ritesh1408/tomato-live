@@ -9,6 +9,11 @@ from app.schemas.payment import (
     PaymentWebhookPayload,
     PaymentWebhookResponse,
 )
+from app.schemas.rider import (
+    RiderAvailabilityStatus,
+    RiderLocationResponse,
+    UpdateRiderLocationRequest,
+)
 
 __all__ = [
     "CreateOrderRequest",
@@ -24,7 +29,10 @@ __all__ = [
     "PaymentWebhookResponse",
     "ReadinessResponse",
     "RegisterRequest",
+    "RiderAvailabilityStatus",
+    "RiderLocationResponse",
     "TokenResponse",
     "UpdateOrderStatusRequest",
+    "UpdateRiderLocationRequest",
     "UserResponse",
 ]
