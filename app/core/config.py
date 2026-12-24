@@ -23,6 +23,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # Application
@@ -54,6 +55,12 @@ class Settings(BaseSettings):
 
     # Health check probes
     health_check_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+
+    # Authentication / JWT (no hardcoded secrets; required in staging/production)
+    jwt_secret_key: SecretStr | None = None
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_access_token_expire_minutes: int = Field(default=60, ge=1, le=10080)
+    jwt_issuer: str = Field(default="tomato-live", min_length=1, max_length=128)
 
     @field_validator("api_v1_prefix")
     @classmethod
@@ -130,15 +137,39 @@ class Settings(BaseSettings):
             raise ValueError("REDIS_URL must use the 'redis://' or 'rediss://' scheme.")
         return cleaned
 
+    @field_validator("jwt_issuer")
+    @classmethod
+    def _validate_jwt_issuer(cls, value: str) -> str:
+        """Trim JWT issuer and reject blank whitespace-only values."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("JWT_ISSUER must not be blank.")
+        return cleaned
+
+    @field_validator("jwt_secret_key", mode="after")
+    @classmethod
+    def _validate_jwt_secret_key(cls, value: SecretStr | None) -> SecretStr | None:
+        """Normalize blank values to None and enforce minimum key length on SecretStr."""
+        if value is None:
+            return None
+        cleaned = value.get_secret_value().strip()
+        if not cleaned:
+            return None
+        if len(cleaned) < 32:
+            raise ValueError("JWT_SECRET_KEY must be at least 32 characters long.")
+        return SecretStr(cleaned)
+
     @model_validator(mode="after")
     def _validate_required_services(self) -> "Settings":
-        """Require external connection URLs in staging and production environments."""
+        """Require external connection URLs and JWT secret in staging and production."""
         if self.app_env in {"staging", "production"}:
             missing: list[str] = []
             if self.database_url is None:
                 missing.append("DATABASE_URL")
             if self.redis_url is None:
                 missing.append("REDIS_URL")
+            if self.jwt_secret_key is None:
+                missing.append("JWT_SECRET_KEY")
             if missing:
                 raise ValueError(
                     f"Missing required settings for '{self.app_env}': {', '.join(missing)}."
@@ -156,6 +187,12 @@ class Settings(BaseSettings):
         if self.redis_url is None:
             raise RuntimeError("REDIS_URL is not configured.")
         return self.redis_url.get_secret_value()
+
+    def require_jwt_secret_key(self) -> str:
+        """Return the raw JWT signing secret or raise if unconfigured."""
+        if self.jwt_secret_key is None:
+            raise RuntimeError("JWT_SECRET_KEY is not configured.")
+        return self.jwt_secret_key.get_secret_value()
 
 
 @lru_cache(maxsize=1)

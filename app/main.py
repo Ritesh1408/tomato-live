@@ -18,12 +18,14 @@ from app.core.config import Settings, get_settings
 from app.core.database import create_db_engine, create_session_factory, dispose_db_engine
 from app.core.logging import configure_logging, request_id_var
 from app.core.redis import close_redis_client, create_redis_client
+from app.core.security import warm_password_hasher
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("app.access")
 
 _REQUEST_ID_HEADER = b"x-request-id"
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class RequestContextMiddleware:
@@ -58,12 +60,17 @@ class RequestContextMiddleware:
             duration_ms = (time.perf_counter() - started) * 1000
             access_logger.info(
                 "%s %s -> %s (%.2fms)",
-                scope.get("method", "-"),
-                scope.get("path", "-"),
+                _sanitize_log_value(str(scope.get("method", "-"))),
+                _sanitize_log_value(str(scope.get("path", "-"))),
                 status_code,
                 duration_ms,
             )
             request_id_var.reset(token)
+
+
+def _sanitize_log_value(value: str) -> str:
+    """Replace ASCII control characters (including CR/LF) to prevent log forging."""
+    return _CONTROL_CHAR_RE.sub("?", value)
 
 
 def _resolve_request_id(headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...]) -> str:
@@ -82,6 +89,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize and cleanly tear down async PostgreSQL and Redis resources."""
     settings: Settings = app.state.settings
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
+    warm_password_hasher()
 
     if settings.database_url is not None:
         engine = create_db_engine(settings)

@@ -1,0 +1,86 @@
+"""Async persistence repository for Orders with race-safe idempotent creation."""
+
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.order import Order, OrderStatus, PaymentStatus
+
+
+class OrderRepository:
+    """Encapsulates SQLAlchemy queries and atomic writes for `orders`."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_by_id(self, order_id: UUID) -> Order | None:
+        """Fetch an order by primary key UUID."""
+        stmt = select(Order).where(Order.id == order_id)
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_by_id_for_update(self, order_id: UUID) -> Order | None:
+        """Fetch an order with a row-level `FOR UPDATE` lock for atomic transitions."""
+        stmt = select(Order).where(Order.id == order_id).with_for_update()
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_by_customer_and_idempotency_key(
+        self,
+        customer_id: UUID,
+        idempotency_key: str,
+    ) -> Order | None:
+        """Fetch an existing order matching `(customer_id, idempotency_key)`."""
+        stmt = select(Order).where(
+            Order.customer_id == customer_id,
+            Order.idempotency_key == idempotency_key,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def insert_order_idempotent(
+        self,
+        *,
+        customer_id: UUID,
+        restaurant_id: UUID,
+        total: Decimal,
+        currency: str,
+        delivery_address: str,
+        delivery_latitude: Decimal,
+        delivery_longitude: Decimal,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> Order | None:
+        """Atomically insert an unpaid `PLACED` order or return None on idempotency conflict."""
+        stmt = (
+            pg_insert(Order)
+            .values(
+                id=uuid4(),
+                customer_id=customer_id,
+                restaurant_id=restaurant_id,
+                status=OrderStatus.PLACED,
+                total=total,
+                currency=currency,
+                payment_status=PaymentStatus.UNPAID,
+                delivery_address=delivery_address,
+                delivery_latitude=delivery_latitude,
+                delivery_longitude=delivery_longitude,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["customer_id", "idempotency_key"],
+            )
+            .returning(Order)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def flush_and_refresh(self, order: Order) -> Order:
+        """Flush pending ORM mutations and refresh database-generated columns."""
+        await self._session.flush()
+        await self._session.refresh(order)
+        return order

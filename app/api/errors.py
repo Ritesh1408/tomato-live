@@ -39,12 +39,55 @@ class AppError(Exception):
         code: str,
         message: str,
         details: list[ErrorDetail] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details or []
+        self.headers = headers
+
+
+class UnauthorizedError(AppError):
+    """Raised when authentication credentials are missing, invalid, or expired."""
+
+    def __init__(
+        self,
+        message: str = "Authentication required.",
+        *,
+        code: str = "UNAUTHORIZED",
+        details: list[ErrorDetail] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        response_headers = {"WWW-Authenticate": "Bearer"}
+        if headers:
+            response_headers.update(headers)
+        super().__init__(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            code=code,
+            message=message,
+            details=details,
+            headers=response_headers,
+        )
+
+
+class ForbiddenError(AppError):
+    """Raised when an authenticated caller lacks permission for an action."""
+
+    def __init__(
+        self,
+        message: str = "You do not have permission to perform this action.",
+        *,
+        code: str = "FORBIDDEN",
+        details: list[ErrorDetail] | None = None,
+    ) -> None:
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code=code,
+            message=message,
+            details=details,
+        )
 
 
 class BadRequestError(AppError):
@@ -151,6 +194,7 @@ async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
         code=exc.code,
         message=exc.message,
         details=exc.details,
+        headers=exc.headers,
     )
 
 

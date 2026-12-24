@@ -74,5 +74,8 @@ def configure_logging(
         existing_handler.setLevel(numeric_level)
         existing_handler.setFormatter(formatter)
 
-    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access", "sqlalchemy.engine"):
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         logging.getLogger(logger_name).setLevel(numeric_level)
+
+    # Never emit SQL statements or bound parameters (emails, password hashes, addresses) at INFO/DEBUG.
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)

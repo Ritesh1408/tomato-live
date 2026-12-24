@@ -1,14 +1,23 @@
-"""Reusable async FastAPI dependency providers."""
+"""Reusable async FastAPI dependency providers for DB, Redis, auth, and services."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Annotated
 
-from fastapi import Request
+from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.api.errors import ServiceUnavailableError
+from app.api.errors import ForbiddenError, ServiceUnavailableError, UnauthorizedError
 from app.core.config import Settings
+from app.models.user import User, UserRole
+from app.repositories.order_repository import OrderRepository
+from app.repositories.user_repository import UserRepository
+from app.services.auth_service import AuthService
 from app.services.health_service import HealthService
+from app.services.order_service import OrderService
+
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -56,3 +65,69 @@ def get_health_service(request: Request) -> HealthService:
         db_engine=db_engine,
         redis_client=redis_client,
     )
+
+
+def get_user_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> UserRepository:
+    """Provide a request-scoped UserRepository."""
+    return UserRepository(session)
+
+
+def get_order_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> OrderRepository:
+    """Provide a request-scoped OrderRepository."""
+    return OrderRepository(session)
+
+
+def get_auth_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    users: Annotated[UserRepository, Depends(get_user_repository)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> AuthService:
+    """Provide a request-scoped AuthService."""
+    return AuthService(session=session, users=users, settings=settings)
+
+
+def get_order_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orders: Annotated[OrderRepository, Depends(get_order_repository)],
+    users: Annotated[UserRepository, Depends(get_user_repository)],
+) -> OrderService:
+    """Provide a request-scoped OrderService."""
+    return OrderService(session=session, orders=orders, users=users)
+
+
+async def get_current_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+) -> User:
+    """Extract and validate the Bearer JWT token and return the active user."""
+    if (
+        credentials is None
+        or credentials.scheme.lower() != "bearer"
+        or not credentials.credentials
+    ):
+        raise UnauthorizedError(
+            message="Bearer access token is required.",
+            code="MISSING_TOKEN",
+        )
+    return await auth_service.authenticate_token(credentials.credentials)
+
+
+def require_roles(*allowed_roles: UserRole) -> Callable[..., Awaitable[User]]:
+    """Build a dependency that enforces membership in the allowed user roles."""
+    allowed = frozenset(allowed_roles)
+
+    async def _dependency(
+        current_user: Annotated[User, Depends(get_current_user)],
+    ) -> User:
+        if current_user.role not in allowed:
+            raise ForbiddenError(
+                message="You do not have permission to access this resource.",
+                code="INSUFFICIENT_ROLE",
+            )
+        return current_user
+
+    return _dependency

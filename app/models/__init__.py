@@ -1,9 +1,19 @@
 """SQLAlchemy ORM models package.
 
-Import future domain model modules here so Alembic autogenerate discovers them
+All domain models are imported here so Alembic autogenerate discovers them
 through `Base.metadata`.
 """
 
 from app.models.base import Base, TimestampMixin
+from app.models.order import Order, OrderStatus, PaymentStatus
+from app.models.user import User, UserRole
 
-__all__ = ["Base", "TimestampMixin"]
+__all__ = [
+    "Base",
+    "Order",
+    "OrderStatus",
+    "PaymentStatus",
+    "TimestampMixin",
+    "User",
+    "UserRole",
+]
