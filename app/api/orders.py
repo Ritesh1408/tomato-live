@@ -11,8 +11,9 @@ from app.api.deps import (
     get_current_user,
     get_order_service,
     get_tracking_service,
-    require_roles,
-    require_stream_auth_roles,
+    rate_limit_user,
+    require_roles_with_rate_limit,
+    require_stream_auth_roles_with_rate_limit,
 )
 from app.api.errors import default_error_responses
 from app.models.user import User, UserRole
@@ -33,7 +34,7 @@ router = APIRouter(prefix="/api/orders", tags=["Orders"])
             "model": OrderResponse,
             "description": "Idempotent replay of an identical previous order creation request.",
         },
-        **default_error_responses(400, 401, 403, 404, 409, 422),
+        **default_error_responses(400, 401, 403, 404, 409, 422, 429),
     },
     summary="Create an unpaid order idempotently",
     description=(
@@ -44,7 +45,10 @@ router = APIRouter(prefix="/api/orders", tags=["Orders"])
 async def create_order(
     payload: CreateOrderRequest,
     response: Response,
-    current_user: Annotated[User, Depends(require_roles(UserRole.CUSTOMER))],
+    current_user: Annotated[
+        User,
+        Depends(require_roles_with_rate_limit("orders_create", UserRole.CUSTOMER)),
+    ],
     order_service: Annotated[OrderService, Depends(get_order_service)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> OrderResponse:
@@ -98,7 +102,7 @@ async def get_order(
                 "the Bearer JWT expires."
             ),
         },
-        **default_error_responses(401, 403, 404, 422, 503),
+        **default_error_responses(401, 403, 404, 422, 429, 503),
     },
     openapi_extra={
         "x-tracking-payload-schema": TrackingEventPayload.model_json_schema(),
@@ -117,7 +121,13 @@ async def track_order(
     request: Request,
     stream_auth: Annotated[
         StreamAuthContext,
-        Depends(require_stream_auth_roles(UserRole.CUSTOMER, UserRole.ADMIN)),
+        Depends(
+            require_stream_auth_roles_with_rate_limit(
+                "order_track",
+                UserRole.CUSTOMER,
+                UserRole.ADMIN,
+            )
+        ),
     ],
     tracking_service: Annotated[OrderTrackingService, Depends(get_tracking_service)],
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
@@ -127,6 +137,12 @@ async def track_order(
         order_id=id,
         actor=stream_auth.user,
     )
+    stream_headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+    stream_headers.update(getattr(request.state, "rate_limit_headers", {}))
     return StreamingResponse(
         tracking_service.stream_order_events(
             order_id=id,
@@ -136,18 +152,14 @@ async def track_order(
             pre_subscribed_queue=queue,
         ),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=stream_headers,
     )
 
 
 @router.post(
     "/{id}/status",
     response_model=OrderResponse,
-    responses=default_error_responses(401, 403, 404, 409, 422),
+    responses=default_error_responses(401, 403, 404, 409, 422, 429),
     summary="Update order status",
     description=(
         "Transitions an order according to the lifecycle state machine, role authorization "
@@ -157,7 +169,7 @@ async def track_order(
 async def update_order_status(
     id: UUID,
     payload: UpdateOrderStatusRequest,
-    current_user: Annotated[User, Depends(get_current_user)],
+    current_user: Annotated[User, Depends(rate_limit_user("orders_status"))],
     order_service: Annotated[OrderService, Depends(get_order_service)],
 ) -> OrderResponse:
     """Delegate order lifecycle transitions to OrderService."""

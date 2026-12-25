@@ -3,9 +3,14 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Request, Response
 
-from app.api.deps import get_app_settings, get_payment_service
+from app.api.deps import (
+    get_app_settings,
+    get_payment_service,
+    get_rate_limiter,
+    resolve_rate_limit_policy,
+)
 from app.api.errors import (
     AppError,
     ServiceUnavailableError,
@@ -13,6 +18,7 @@ from app.api.errors import (
     default_error_responses,
 )
 from app.core.config import Settings
+from app.core.rate_limiter import RedisRateLimiter, extract_client_ip
 from app.core.webhook_signature import (
     VerifiedWebhookSignature,
     WebhookSignatureError,
@@ -54,13 +60,23 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
 
 async def verify_payment_webhook_request(
     request: Request,
+    response: Response,
     settings: Annotated[Settings, Depends(get_app_settings)],
+    limiter: Annotated[RedisRateLimiter, Depends(get_rate_limiter)],
     x_signature: Annotated[str | None, Header(alias="X-Signature")] = None,
 ) -> tuple[bytes, VerifiedWebhookSignature]:
     """Validate payload size, header uniqueness, secret config, and HMAC before DB access."""
     _ = x_signature  # Declared for OpenAPI; raw header list checked below for ambiguity.
+    client_ip = extract_client_ip(
+        request,
+        trusted_proxy_count=settings.rate_limit_trusted_proxy_count,
+    )
     signature_headers = request.headers.getlist("x-signature")
     if len(signature_headers) > 1:
+        await limiter.enforce(
+            policy=resolve_rate_limit_policy(settings, "payment_webhook_invalid"),
+            subject=f"ip:{client_ip}",
+        )
         logger.warning("webhook_signature_rejected code=MALFORMED_SIGNATURE")
         raise UnauthorizedError(
             message="Malformed X-Signature header.",
@@ -85,6 +101,10 @@ async def verify_payment_webhook_request(
             tolerance_seconds=settings.payment_webhook_tolerance_seconds,
         )
     except WebhookSignatureError as exc:
+        await limiter.enforce(
+            policy=resolve_rate_limit_policy(settings, "payment_webhook_invalid"),
+            subject=f"ip:{client_ip}",
+        )
         logger.warning("webhook_signature_rejected code=%s", exc.code)
         raise UnauthorizedError(
             message=exc.message,
@@ -92,6 +112,13 @@ async def verify_payment_webhook_request(
             headers={"WWW-Authenticate": "Signature"},
         ) from exc
 
+    valid_result = await limiter.enforce(
+        policy=resolve_rate_limit_policy(settings, "payment_webhook"),
+        subject=f"ip:{client_ip}",
+    )
+    valid_headers = valid_result.headers()
+    if valid_headers:
+        response.headers.update(valid_headers)
     request.state.verified_webhook = (raw_body, signature_value, verified)
     return raw_body, verified
 
@@ -100,7 +127,7 @@ async def verify_payment_webhook_request(
     "/webhook",
     response_model=PaymentWebhookResponse,
     dependencies=[Depends(verify_payment_webhook_request)],
-    responses=default_error_responses(400, 401, 404, 409, 413, 422, 503),
+    responses=default_error_responses(400, 401, 404, 409, 413, 422, 429, 503),
     summary="Receive payment provider webhook",
     description=(
         "Verifies `X-Signature: t=<unix_timestamp>,v1=<hex_hmac>` over the exact raw request "

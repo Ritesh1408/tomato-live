@@ -162,6 +162,26 @@ class ServiceUnavailableError(AppError):
         )
 
 
+class TooManyRequestsError(AppError):
+    """Raised when a caller exceeds a distributed rate limit."""
+
+    def __init__(
+        self,
+        message: str = "Rate limit exceeded.",
+        *,
+        code: str = "RATE_LIMITED",
+        details: list[ErrorDetail] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code=code,
+            message=message,
+            details=details,
+            headers=headers,
+        )
+
+
 def _error_response(
     *,
     status_code: int,

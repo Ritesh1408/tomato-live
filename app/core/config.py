@@ -107,6 +107,37 @@ class Settings(BaseSettings):
     payment_webhook_secret: SecretStr | None = None
     payment_webhook_tolerance_seconds: int = Field(default=300, ge=1, le=3600)
 
+    # Distributed rate limiting (fail_mode="open" avoids outages if Redis drops).
+    rate_limit_enabled: bool = True
+    rate_limit_fail_mode: Literal["open", "closed"] = "open"
+    rate_limit_trusted_proxy_count: int = Field(default=0, ge=0, le=10)
+    rate_limit_auth_login_ip_rpm: int = Field(default=60, ge=1, le=100_000)
+    rate_limit_auth_login_ip_burst: int = Field(default=20, ge=1, le=10_000)
+    rate_limit_auth_login_email_rpm: int = Field(default=10, ge=1, le=100_000)
+    rate_limit_auth_login_email_burst: int = Field(default=5, ge=1, le=10_000)
+    rate_limit_auth_register_rpm: int = Field(default=30, ge=1, le=100_000)
+    rate_limit_auth_register_burst: int = Field(default=15, ge=1, le=10_000)
+    rate_limit_support_rpm: int = Field(default=30, ge=1, le=100_000)
+    rate_limit_support_burst: int = Field(default=10, ge=1, le=10_000)
+    rate_limit_rider_location_rpm: int = Field(default=60, ge=1, le=100_000)
+    rate_limit_rider_location_burst: int = Field(default=30, ge=1, le=10_000)
+    rate_limit_orders_create_rpm: int = Field(default=60, ge=1, le=100_000)
+    rate_limit_orders_create_burst: int = Field(default=30, ge=1, le=10_000)
+    rate_limit_orders_status_rpm: int = Field(default=1800, ge=1, le=100_000)
+    rate_limit_orders_status_burst: int = Field(default=400, ge=1, le=10_000)
+    rate_limit_rider_offers_list_rpm: int = Field(default=180, ge=1, le=100_000)
+    rate_limit_rider_offers_list_burst: int = Field(default=60, ge=1, le=10_000)
+    rate_limit_rider_offer_accept_rpm: int = Field(default=120, ge=1, le=100_000)
+    rate_limit_rider_offer_accept_burst: int = Field(default=30, ge=1, le=10_000)
+    rate_limit_order_track_rpm: int = Field(default=30, ge=1, le=100_000)
+    rate_limit_order_track_burst: int = Field(default=15, ge=1, le=10_000)
+    rate_limit_payment_webhook_rpm: int = Field(default=1800, ge=1, le=100_000)
+    rate_limit_payment_webhook_burst: int = Field(default=400, ge=1, le=10_000)
+    rate_limit_payment_webhook_invalid_rpm: int = Field(default=60, ge=1, le=100_000)
+    rate_limit_payment_webhook_invalid_burst: int = Field(default=20, ge=1, le=10_000)
+    rate_limit_eval_actors_rpm: int = Field(default=15, ge=1, le=100_000)
+    rate_limit_eval_actors_burst: int = Field(default=10, ge=1, le=10_000)
+
     @field_validator("api_v1_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:

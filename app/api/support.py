@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_support_service, require_roles
+from app.api.deps import get_support_service, require_roles_with_rate_limit
 from app.api.errors import default_error_responses
 from app.models.user import User, UserRole
 from app.schemas.support import SupportChatRequest, SupportChatResponse
@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/support", tags=["Support"])
 @router.post(
     "/ask",
     response_model=SupportChatResponse,
-    responses=default_error_responses(400, 401, 403, 404, 422, 503),
+    responses=default_error_responses(400, 401, 403, 404, 422, 429, 503),
     summary="Ask the read-only AI customer support assistant",
     description=(
         "Official Round 2 endpoint. Answers order, payment, live tracking, ETA, restaurant, "
@@ -28,7 +28,10 @@ router = APIRouter(prefix="/api/support", tags=["Support"])
 )
 async def support_ask(
     payload: SupportChatRequest,
-    current_user: Annotated[User, Depends(require_roles(UserRole.CUSTOMER, UserRole.ADMIN))],
+    current_user: Annotated[
+        User,
+        Depends(require_roles_with_rate_limit("support", UserRole.CUSTOMER, UserRole.ADMIN)),
+    ],
     support_service: Annotated[SupportService, Depends(get_support_service)],
 ) -> SupportChatResponse:
     """Delegate authenticated customer support question to SupportService."""
@@ -41,7 +44,7 @@ async def support_ask(
 @router.post(
     "/chat",
     response_model=SupportChatResponse,
-    responses=default_error_responses(400, 401, 403, 404, 422, 503),
+    responses=default_error_responses(400, 401, 403, 404, 422, 429, 503),
     summary="Ask the read-only AI customer support assistant (legacy alias)",
     description=(
         "Backwards-compatible alias for `POST /api/support/ask`. "
@@ -50,7 +53,10 @@ async def support_ask(
 )
 async def support_chat(
     payload: SupportChatRequest,
-    current_user: Annotated[User, Depends(require_roles(UserRole.CUSTOMER, UserRole.ADMIN))],
+    current_user: Annotated[
+        User,
+        Depends(require_roles_with_rate_limit("support", UserRole.CUSTOMER, UserRole.ADMIN)),
+    ],
     support_service: Annotated[SupportService, Depends(get_support_service)],
 ) -> SupportChatResponse:
     """Delegate authenticated customer support chat turn to SupportService."""

@@ -447,6 +447,12 @@ async def test_redis_failure_and_unconfigured_return_503_without_leaking_secrets
         async def ping(self):
             raise RedisConnectionError(f"Connection refused for {fake_secret}")
 
+        async def evalsha(self, *args, **kwargs):
+            raise RedisConnectionError(f"Connection refused for {fake_secret}")
+
+        async def eval(self, *args, **kwargs):
+            raise RedisConnectionError(f"Connection refused for {fake_secret}")
+
     try:
         db_app.state.redis_client = _BrokenRedis()
         with caplog.at_level(logging.DEBUG):

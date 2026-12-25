@@ -5,7 +5,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_dispatch_service, get_rider_service, require_roles
+from app.api.deps import (
+    get_dispatch_service,
+    get_rider_service,
+    require_rider_self_or_admin_with_rate_limit,
+)
 from app.api.errors import default_error_responses
 from app.models.user import User, UserRole
 from app.schemas.dispatch import (
@@ -23,7 +27,7 @@ router = APIRouter(prefix="/api/riders", tags=["Riders"])
 @router.post(
     "/{id}/location",
     response_model=RiderLocationResponse,
-    responses=default_error_responses(401, 403, 404, 422, 503),
+    responses=default_error_responses(401, 403, 404, 422, 429, 503),
     summary="Update rider live location",
     description=(
         "Updates an authenticated RIDER's own GPS coordinates (or any rider by ADMIN) "
@@ -38,7 +42,16 @@ router = APIRouter(prefix="/api/riders", tags=["Riders"])
 async def update_rider_location(
     id: UUID,
     payload: UpdateRiderLocationRequest,
-    current_user: Annotated[User, Depends(require_roles(UserRole.RIDER, UserRole.ADMIN))],
+    current_user: Annotated[
+        User,
+        Depends(
+            require_rider_self_or_admin_with_rate_limit(
+                "rider_location",
+                allow_admin=True,
+                denied_message="You cannot update another rider's location.",
+            )
+        ),
+    ],
     rider_service: Annotated[RiderService, Depends(get_rider_service)],
 ) -> RiderLocationResponse:
     """Delegate authorized rider location update to RiderService."""
@@ -52,7 +65,7 @@ async def update_rider_location(
 @router.get(
     "/{id}/offers",
     response_model=RiderOfferListResponse,
-    responses=default_error_responses(401, 403, 422),
+    responses=default_error_responses(401, 403, 422, 429),
     summary="List rider delivery offers",
     description=(
         "Returns delivery offers wrapped in `{\"offers\": [{\"offer_id\": ..., \"order_id\": ...}]}` "
@@ -63,7 +76,16 @@ async def update_rider_location(
 )
 async def list_rider_offers(
     id: UUID,
-    current_user: Annotated[User, Depends(require_roles(UserRole.RIDER, UserRole.ADMIN))],
+    current_user: Annotated[
+        User,
+        Depends(
+            require_rider_self_or_admin_with_rate_limit(
+                "rider_offers_list",
+                allow_admin=True,
+                denied_message="You cannot view another rider's offers.",
+            )
+        ),
+    ],
     dispatch_service: Annotated[DispatchService, Depends(get_dispatch_service)],
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -86,7 +108,7 @@ async def list_rider_offers(
 @router.post(
     "/{id}/offers/{offerId}/accept",
     response_model=AcceptOfferResponse,
-    responses=default_error_responses(401, 403, 404, 409, 422),
+    responses=default_error_responses(401, 403, 404, 409, 422, 429),
     summary="Accept a pending rider offer",
     description=(
         "Atomically accepts an active, unexpired PENDING offer for the authenticated RIDER. "
@@ -97,7 +119,16 @@ async def list_rider_offers(
 async def accept_rider_offer(
     id: UUID,
     offerId: UUID,
-    current_user: Annotated[User, Depends(require_roles(UserRole.RIDER))],
+    current_user: Annotated[
+        User,
+        Depends(
+            require_rider_self_or_admin_with_rate_limit(
+                "rider_offer_accept",
+                allow_admin=False,
+                denied_message="You cannot accept another rider's offer.",
+            )
+        ),
+    ],
     dispatch_service: Annotated[DispatchService, Depends(get_dispatch_service)],
 ) -> AcceptOfferResponse:
     """Delegate atomic, race-safe offer acceptance to DispatchService."""

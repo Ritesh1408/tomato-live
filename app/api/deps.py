@@ -4,8 +4,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import Depends, Request
+from fastapi import Depends, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -17,6 +18,11 @@ from app.api.errors import (
     UnauthorizedError,
 )
 from app.core.config import Settings
+from app.core.rate_limiter import (
+    RateLimitPolicy,
+    RedisRateLimiter,
+    extract_client_ip,
+)
 from app.integrations.llm_provider import LLMProvider, create_llm_provider
 from app.models.user import User, UserRole
 from app.repositories.conversation_repository import ConversationRepository
@@ -561,6 +567,205 @@ def require_stream_auth_roles(*allowed_roles: UserRole) -> Callable[..., Awaitab
                 message="You do not have permission to access this resource.",
                 code="INSUFFICIENT_ROLE",
             )
+        return auth_ctx
+
+    return _dependency
+
+
+def get_rate_limiter(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> RedisRateLimiter:
+    """Provide a distributed RedisRateLimiter bound to the shared app Redis client."""
+    return RedisRateLimiter(
+        request.app.state.redis_client,
+        key_prefix=settings.redis_key_prefix,
+        enabled=settings.rate_limit_enabled,
+        fail_mode=settings.rate_limit_fail_mode,
+    )
+
+
+def resolve_rate_limit_policy(settings: Settings, policy_name: str) -> RateLimitPolicy:
+    """Resolve a named rate-limit policy from current application settings."""
+    policies = {
+        "auth_login_ip": RateLimitPolicy(
+            name="auth_login_ip",
+            requests_per_minute=settings.rate_limit_auth_login_ip_rpm,
+            burst=settings.rate_limit_auth_login_ip_burst,
+        ),
+        "auth_login_email": RateLimitPolicy(
+            name="auth_login_email",
+            requests_per_minute=settings.rate_limit_auth_login_email_rpm,
+            burst=settings.rate_limit_auth_login_email_burst,
+        ),
+        "auth_register": RateLimitPolicy(
+            name="auth_register",
+            requests_per_minute=settings.rate_limit_auth_register_rpm,
+            burst=settings.rate_limit_auth_register_burst,
+        ),
+        "support": RateLimitPolicy(
+            name="support",
+            requests_per_minute=settings.rate_limit_support_rpm,
+            burst=settings.rate_limit_support_burst,
+        ),
+        "rider_location": RateLimitPolicy(
+            name="rider_location",
+            requests_per_minute=settings.rate_limit_rider_location_rpm,
+            burst=settings.rate_limit_rider_location_burst,
+        ),
+        "orders_create": RateLimitPolicy(
+            name="orders_create",
+            requests_per_minute=settings.rate_limit_orders_create_rpm,
+            burst=settings.rate_limit_orders_create_burst,
+        ),
+        "orders_status": RateLimitPolicy(
+            name="orders_status",
+            requests_per_minute=settings.rate_limit_orders_status_rpm,
+            burst=settings.rate_limit_orders_status_burst,
+        ),
+        "rider_offers_list": RateLimitPolicy(
+            name="rider_offers_list",
+            requests_per_minute=settings.rate_limit_rider_offers_list_rpm,
+            burst=settings.rate_limit_rider_offers_list_burst,
+        ),
+        "rider_offer_accept": RateLimitPolicy(
+            name="rider_offer_accept",
+            requests_per_minute=settings.rate_limit_rider_offer_accept_rpm,
+            burst=settings.rate_limit_rider_offer_accept_burst,
+        ),
+        "order_track": RateLimitPolicy(
+            name="order_track",
+            requests_per_minute=settings.rate_limit_order_track_rpm,
+            burst=settings.rate_limit_order_track_burst,
+        ),
+        "payment_webhook": RateLimitPolicy(
+            name="payment_webhook",
+            requests_per_minute=settings.rate_limit_payment_webhook_rpm,
+            burst=settings.rate_limit_payment_webhook_burst,
+        ),
+        "payment_webhook_invalid": RateLimitPolicy(
+            name="payment_webhook_invalid",
+            requests_per_minute=settings.rate_limit_payment_webhook_invalid_rpm,
+            burst=settings.rate_limit_payment_webhook_invalid_burst,
+        ),
+        "eval_actors": RateLimitPolicy(
+            name="eval_actors",
+            requests_per_minute=settings.rate_limit_eval_actors_rpm,
+            burst=settings.rate_limit_eval_actors_burst,
+        ),
+    }
+    return policies[policy_name]
+
+
+def _apply_rate_limit_headers(response: Response, headers: dict[str, str]) -> None:
+    if headers:
+        response.headers.update(headers)
+
+
+def rate_limit_ip(policy_name: str) -> Callable[..., Awaitable[None]]:
+    """Build an unauthenticated IP-based rate-limit dependency."""
+
+    async def _dependency(
+        request: Request,
+        response: Response,
+        settings: Annotated[Settings, Depends(get_app_settings)],
+        limiter: Annotated[RedisRateLimiter, Depends(get_rate_limiter)],
+    ) -> None:
+        client_ip = extract_client_ip(
+            request,
+            trusted_proxy_count=settings.rate_limit_trusted_proxy_count,
+        )
+        policy = resolve_rate_limit_policy(settings, policy_name)
+        result = await limiter.enforce(policy=policy, subject=f"ip:{client_ip}")
+        _apply_rate_limit_headers(response, result.headers())
+
+    return _dependency
+
+
+def rate_limit_user(policy_name: str) -> Callable[..., Awaitable[User]]:
+    """Authenticate any user and enforce a per-user distributed rate limit."""
+
+    async def _dependency(
+        response: Response,
+        current_user: Annotated[User, Depends(get_current_user)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
+        limiter: Annotated[RedisRateLimiter, Depends(get_rate_limiter)],
+    ) -> User:
+        policy = resolve_rate_limit_policy(settings, policy_name)
+        result = await limiter.enforce(policy=policy, subject=f"user:{current_user.id}")
+        _apply_rate_limit_headers(response, result.headers())
+        return current_user
+
+    return _dependency
+
+
+def require_roles_with_rate_limit(
+    policy_name: str,
+    *allowed_roles: UserRole,
+) -> Callable[..., Awaitable[User]]:
+    """Enforce role authorization before touching Redis for per-user rate limiting."""
+    role_dep = require_roles(*allowed_roles)
+
+    async def _dependency(
+        response: Response,
+        current_user: Annotated[User, Depends(role_dep)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
+        limiter: Annotated[RedisRateLimiter, Depends(get_rate_limiter)],
+    ) -> User:
+        policy = resolve_rate_limit_policy(settings, policy_name)
+        result = await limiter.enforce(policy=policy, subject=f"user:{current_user.id}")
+        _apply_rate_limit_headers(response, result.headers())
+        return current_user
+
+    return _dependency
+
+
+def require_rider_self_or_admin_with_rate_limit(
+    policy_name: str,
+    *,
+    allow_admin: bool = True,
+    denied_message: str = "You cannot access another rider's resource.",
+) -> Callable[..., Awaitable[User]]:
+    """Enforce role and rider self-ownership before touching Redis for rate limiting."""
+    allowed_roles = (UserRole.RIDER, UserRole.ADMIN) if allow_admin else (UserRole.RIDER,)
+    role_dep = require_roles(*allowed_roles)
+
+    async def _dependency(
+        id: UUID,
+        response: Response,
+        current_user: Annotated[User, Depends(role_dep)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
+        limiter: Annotated[RedisRateLimiter, Depends(get_rate_limiter)],
+    ) -> User:
+        if current_user.role == UserRole.RIDER and current_user.id != id:
+            raise ForbiddenError(
+                message=denied_message,
+                code="RIDER_ACCESS_DENIED",
+            )
+        policy = resolve_rate_limit_policy(settings, policy_name)
+        result = await limiter.enforce(policy=policy, subject=f"user:{current_user.id}")
+        _apply_rate_limit_headers(response, result.headers())
+        return current_user
+
+    return _dependency
+
+
+def require_stream_auth_roles_with_rate_limit(
+    policy_name: str,
+    *allowed_roles: UserRole,
+) -> Callable[..., Awaitable[StreamAuthContext]]:
+    """Authenticate SSE caller (closing DB session), check role, then enforce rate limit."""
+    stream_role_dep = require_stream_auth_roles(*allowed_roles)
+
+    async def _dependency(
+        request: Request,
+        auth_ctx: Annotated[StreamAuthContext, Depends(stream_role_dep)],
+        settings: Annotated[Settings, Depends(get_app_settings)],
+        limiter: Annotated[RedisRateLimiter, Depends(get_rate_limiter)],
+    ) -> StreamAuthContext:
+        policy = resolve_rate_limit_policy(settings, policy_name)
+        result = await limiter.enforce(policy=policy, subject=f"user:{auth_ctx.user.id}")
+        request.state.rate_limit_headers = result.headers()
         return auth_ctx
 
     return _dependency
