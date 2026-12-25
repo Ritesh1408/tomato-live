@@ -363,7 +363,6 @@ async def test_support_tool_security_allowlist_and_timeouts(
             settings=db_settings.model_copy(update={"support_tool_timeout_seconds": 3.0}),
         )
 
-        # Allowlist strictly read-only.
         allowed = {d.name for d in executor.definitions()}
         assert allowed == {
             "get_customer_orders",
@@ -374,7 +373,6 @@ async def test_support_tool_security_allowlist_and_timeouts(
             "get_restaurant_information",
         }
 
-        # Unknown tool rejected.
         unk = await executor.execute(name="execute_sql", raw_arguments={"query": "SELECT * FROM users"})
         assert not unk.ok and json.loads(unk.payload_json)["error"] == "UNKNOWN_TOOL"
 
@@ -392,7 +390,6 @@ async def test_support_tool_security_allowlist_and_timeouts(
         )
         assert not cross.ok and json.loads(cross.payload_json)["error"] == "ORDER_NOT_FOUND"
 
-        # Tool timeout handled cleanly.
         executor._settings = db_settings.model_copy(
             update={"support_tool_timeout_seconds": 0.1}
         )
@@ -540,5 +537,5 @@ async def test_support_llm_failures_injection_tool_cap_and_concurrent_history(
     )
     saved = await conv_repo.load_for_owner(conversation_id=conv_id, owner_id=alice.id)
     assert saved is not None
-    assert len(saved.messages) == 8  # 4 concurrent user+assistant turn pairs preserved
+    assert len(saved.messages) == 8
     assert 0 < await db_redis_client.ttl(conv_repo.key_for(conv_id)) <= db_settings.support_conversation_ttl_seconds

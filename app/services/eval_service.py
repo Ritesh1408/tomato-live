@@ -101,11 +101,9 @@ class EvalService:
                     code="LOCATION_STORE_UNAVAILABLE",
                 ) from exc
 
-        # Verify JWT signing secret is available before inserting rows.
         self._settings.require_jwt_secret_key()
 
-        # Single cryptographically random unusable password per batch hashed once with Argon2id
-        # (never returned, never logged, never hardcoded). Actors authenticate via minted JWTs.
+        # One random unusable password per batch hashed once; actors authenticate via minted JWTs.
         batch_id = uuid4().hex[:10]
         unusable_hash = await hash_password_async(f"!eval-no-login-{secrets.token_urlsafe(32)}")
 
@@ -184,8 +182,7 @@ class EvalService:
         created_user_ids = [*rider_ids, *restaurant_ids, *customer_ids]
         seeded_rider_ids: list[UUID] = []
 
-        # Seed nearby rider GPS locations in Redis and mint JWTs; run scoped compensating
-        # cleanup on any failure so partial actor batches and usable tokens are never returned.
+        # Compensate on any post-commit failure so partial batches never return usable tokens.
         try:
             if rider_ids:
                 now = datetime.now(tz=timezone.utc)

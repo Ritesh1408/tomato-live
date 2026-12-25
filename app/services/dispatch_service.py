@@ -121,7 +121,6 @@ class DispatchService:
             await self._session.commit()
             return DispatchOutcome(result=f"terminal_{job.status.value.lower()}", order_id=order_id)
 
-        # Expire any overdue PENDING offer or wait if one is still live.
         pending_offer = await self._offers.get_pending_for_order_for_update(order_id)
         if pending_offer is not None:
             if pending_offer.expires_at > db_now:
@@ -187,9 +186,7 @@ class DispatchService:
         fallback_selected = None
         fallback_rank: tuple[int, float, str] | None = None
 
-        # Iteratively expand Redis 5.0 GEORADIUS rings until an eligible rider with
-        # unoffered remaining capacity is found (or all candidates within dispatch_radius_km
-        # are exhausted, falling back to an eligible rider with pending offers if needed).
+        # Expand Redis 5.0 GEORADIUS rings to avoid hiding eligible riders behind closer ineligible ones.
         try:
             async for batch in self._locations.iter_nearby_fresh_rider_batches(
                 lat=origin_lat,
@@ -204,7 +201,6 @@ class DispatchService:
                 if not remaining_ids:
                     continue
 
-                # Confirm eligibility, active RIDER role, availability, and capacity in PostgreSQL.
                 profiles = await self._riders.get_available_active_profiles(remaining_ids)
                 if not profiles:
                     continue

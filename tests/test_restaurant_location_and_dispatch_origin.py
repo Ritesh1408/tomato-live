@@ -162,7 +162,6 @@ async def test_restaurant_location_auth_rbac_registration_and_validation(
         )
         assert denied.status_code == 403
 
-    # Owner creates pickup coordinates and address.
     create_res = await db_client.put(
         f"/api/restaurants/{rest_id}/location",
         json={
@@ -207,7 +206,6 @@ async def test_restaurant_location_auth_rbac_registration_and_validation(
         )
         assert nf.status_code == 404
 
-    # Boundary coordinates succeed.
     for lat, lng in ((-90, -180), (90, 180)):
         ok = await db_client.put(
             f"/api/restaurants/{rest_id}/location",
@@ -331,7 +329,6 @@ async def test_dispatch_uses_restaurant_pickup_coordinates_not_delivery_coordina
     assert outcome.result == "offer_created"
     assert outcome.rider_id == rider_at_restaurant.id
 
-    # Verify delivery destination coordinates on the order remain untouched.
     async with db_session_factory() as session:
         order = await OrderRepository(session).get_by_id(order_id)
         assert order is not None

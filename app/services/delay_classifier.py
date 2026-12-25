@@ -67,7 +67,6 @@ class DelayClassifier:
         if picked_up_at is not None:
             timestamps["picked_up_at"] = _to_iso(picked_up_at)
 
-        # Terminal orders are never actively delayed.
         if order.status in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
             return DelayClassificationOutput(
                 order_id=order.id,
@@ -78,7 +77,6 @@ class DelayClassifier:
                 escalation_required=False,
             )
 
-        # 1. Unpaid / non-settled payment blocks progression.
         if order.payment_status != PaymentStatus.PAID:
             return DelayClassificationOutput(
                 order_id=order.id,
@@ -92,7 +90,6 @@ class DelayClassifier:
                 escalation_required=order.payment_status in {PaymentStatus.FAILED, PaymentStatus.REFUNDED},
             )
 
-        # 2. Paid order waiting for restaurant acceptance or preparation.
         if order.status == OrderStatus.PLACED:
             age_s = max(0.0, (now_utc - _as_utc(order.created_at)).total_seconds())
             if age_s >= float(self._cfg.acceptance_threshold_seconds):
@@ -145,7 +142,6 @@ class DelayClassifier:
                 escalation_required=False,
             )
 
-        # 3. READY without assigned rider -> dispatch evidence.
         if order.status == OrderStatus.READY and order.assigned_rider_id is None:
             if dispatch_job is None:
                 return DelayClassificationOutput(
@@ -208,7 +204,6 @@ class DelayClassifier:
                 escalation_required=False,
             )
 
-        # 4. Rider assigned (READY or PICKED_UP): check location freshness first.
         now_epoch = now_utc.timestamp()
         is_fresh = False
         if rider_snapshot is not None:
@@ -236,7 +231,6 @@ class DelayClassifier:
                 escalation_required=True,
             )
 
-        # 5. Check stationary movement across timestamped tracking samples.
         stationary = self._evaluate_stationary_evidence(location_samples)
         if stationary is not None:
             span_s, moved_m, sample_count = stationary
@@ -253,7 +247,6 @@ class DelayClassifier:
                 escalation_required=True,
             )
 
-        # 6. Check elapsed PICKED_UP time relative to straight-line ETA + grace.
         if order.status == OrderStatus.PICKED_UP and current_eta_minutes is not None:
             anchor_ts = _as_utc(picked_up_at or order.updated_at)
             elapsed_min = max(0.0, (now_utc - anchor_ts).total_seconds() / 60.0)

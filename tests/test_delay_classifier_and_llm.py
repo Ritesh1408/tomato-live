@@ -108,7 +108,6 @@ def test_delay_classifier_covers_all_classifications() -> None:
     )
     rider_id = uuid4()
 
-    # 1. PAYMENT_PENDING (UNPAID and FAILED).
     unpaid = _make_order(status=OrderStatus.PLACED, payment_status=PaymentStatus.UNPAID, created_at=now - timedelta(minutes=10))
     r_unpaid = clf.classify(order=unpaid, dispatch_job=None, rider_snapshot=None, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now)
     assert r_unpaid.classification == DelayClassification.PAYMENT_PENDING
@@ -119,7 +118,6 @@ def test_delay_classifier_covers_all_classifications() -> None:
     assert r_failed.classification == DelayClassification.PAYMENT_PENDING
     assert r_failed.escalation_required is True
 
-    # 2. RESTAURANT_PREPARATION_DELAY (PLACED > 300s and ACCEPTED > 900s).
     placed_old = _make_order(status=OrderStatus.PLACED, created_at=now - timedelta(seconds=400))
     r_placed = clf.classify(order=placed_old, dispatch_job=None, rider_snapshot=None, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now)
     assert r_placed.classification == DelayClassification.RESTAURANT_PREPARATION_DELAY
@@ -129,14 +127,12 @@ def test_delay_classifier_covers_all_classifications() -> None:
     r_acc = clf.classify(order=accepted_old, dispatch_job=None, rider_snapshot=None, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now)
     assert r_acc.classification == DelayClassification.RESTAURANT_PREPARATION_DELAY
 
-    # 3. NO_RIDER_AVAILABLE.
     ready_no_rider = _make_order(status=OrderStatus.READY, created_at=now - timedelta(minutes=15))
     j_none = _make_job(ready_no_rider, status=DispatchJobStatus.NO_RIDER_AVAILABLE, attempt_count=5, created_at=now - timedelta(minutes=5), last_error="NO_ELIGIBLE_RIDERS")
     r_none = clf.classify(order=ready_no_rider, dispatch_job=j_none, rider_snapshot=None, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now)
     assert r_none.classification == DelayClassification.NO_RIDER_AVAILABLE
     assert r_none.escalation_required is True
 
-    # 4. RIDER_ASSIGNMENT_DELAY (wait exceeded and missing restaurant coords).
     j_wait = _make_job(ready_no_rider, status=DispatchJobStatus.AWAITING_OFFER, attempt_count=2, created_at=now - timedelta(seconds=240))
     r_assign = clf.classify(order=ready_no_rider, dispatch_job=j_wait, rider_snapshot=None, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now)
     assert r_assign.classification == DelayClassification.RIDER_ASSIGNMENT_DELAY
@@ -146,14 +142,12 @@ def test_delay_classifier_covers_all_classifications() -> None:
     assert r_mloc.classification == DelayClassification.RIDER_ASSIGNMENT_DELAY
     assert "MISSING_RESTAURANT_LOCATION" in r_mloc.evidence[0]
 
-    # 5. LOCATION_UNAVAILABLE (missing & stale).
     assigned = _make_order(status=OrderStatus.READY, created_at=now - timedelta(minutes=15), updated_at=now - timedelta(minutes=2), assigned_rider_id=rider_id)
     assert clf.classify(order=assigned, dispatch_job=None, rider_snapshot=None, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now).classification == DelayClassification.LOCATION_UNAVAILABLE
 
     stale_snap = _make_rider_snapshot(rider_id, lat=17.39, lng=78.49, ts=now - timedelta(seconds=90))
     assert clf.classify(order=assigned, dispatch_job=None, rider_snapshot=stale_snap, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now).classification == DelayClassification.LOCATION_UNAVAILABLE
 
-    # 6. RIDER_NOT_MOVING (stationary <50m across >=180s) vs moving rider.
     fresh_snap = _make_rider_snapshot(rider_id, lat=17.3901, lng=78.4901, ts=now - timedelta(seconds=10))
     stationary_samples = [
         LocationSample(lat=17.3900, lng=78.4900, timestamp=now - timedelta(seconds=240)),
@@ -170,13 +164,11 @@ def test_delay_classifier_covers_all_classifications() -> None:
     ]
     assert clf.classify(order=assigned, dispatch_job=None, rider_snapshot=fresh_snap, location_samples=moving_samples, picked_up_at=None, current_eta_minutes=10.0, now=now).classification == DelayClassification.UNKNOWN
 
-    # 7. DELIVERY_DELAY (PICKED_UP elapsed > ETA + grace).
     picked = _make_order(status=OrderStatus.PICKED_UP, created_at=now - timedelta(minutes=50), updated_at=now - timedelta(minutes=30), assigned_rider_id=rider_id)
     r_del = clf.classify(order=picked, dispatch_job=None, rider_snapshot=fresh_snap, location_samples=moving_samples, picked_up_at=now - timedelta(minutes=30), current_eta_minutes=12.0, now=now)
     assert r_del.classification == DelayClassification.DELIVERY_DELAY
     assert r_del.escalation_required is True
 
-    # 8. UNKNOWN for fresh order and terminal orders.
     fresh_placed = _make_order(status=OrderStatus.PLACED, created_at=now - timedelta(seconds=30))
     assert clf.classify(order=fresh_placed, dispatch_job=None, rider_snapshot=None, location_samples=[], picked_up_at=None, current_eta_minutes=None, now=now).classification == DelayClassification.UNKNOWN
     for term in (OrderStatus.DELIVERED, OrderStatus.CANCELLED):
@@ -230,7 +222,6 @@ async def test_openai_compatible_provider_success_and_error_modes() -> None:
     assert res.tool_calls[0].name == "get_customer_orders"
     assert res.tool_calls[0].arguments == {"limit": 3}
 
-    # Timeout
     def _timeout(_req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out")
 
@@ -240,14 +231,12 @@ async def test_openai_compatible_provider_success_and_error_modes() -> None:
             transport=httpx.MockTransport(_timeout),
         ).generate(messages=[LLMMessage(role="user", content="hi")], tools=[], max_output_tokens=64, timeout_seconds=1.0)
 
-    # HTTP 429
     with pytest.raises(LLMRateLimitError):
         await OpenAICompatibleLLMProvider(
             api_key="sk-test", base_url="https://llm.example.test/v1", model_name="m",
             transport=httpx.MockTransport(lambda _r: httpx.Response(429, json={"error": "rate"})),
         ).generate(messages=[LLMMessage(role="user", content="hi")], tools=[], max_output_tokens=64, timeout_seconds=1.0)
 
-    # Malformed JSON / bad tool args
     for bad_resp in (
         httpx.Response(200, content=b"not-json"),
         httpx.Response(200, json={"choices": []}),
@@ -259,7 +248,6 @@ async def test_openai_compatible_provider_success_and_error_modes() -> None:
                 transport=httpx.MockTransport(lambda _r, br=bad_resp: br),
             ).generate(messages=[LLMMessage(role="user", content="hi")], tools=[], max_output_tokens=64, timeout_seconds=1.0)
 
-    # Factory behavior with/without credentials.
     no_key = Settings(_env_file=None, app_env="test", support_llm_provider="auto")
     p_mock = create_llm_provider(no_key)
     assert isinstance(p_mock, DeterministicMockLLMProvider) and p_mock.is_mock is True

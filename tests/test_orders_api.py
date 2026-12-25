@@ -26,7 +26,7 @@ async def _mark_order_paid_for_test(
     session_factory: async_sessionmaker[AsyncSession],
     order_id: UUID,
 ) -> None:
-    """Flip payment_status to PAID directly in DB (Phase 3 will add payment APIs)."""
+    """Flip payment_status to PAID directly in DB for order lifecycle tests."""
     async with session_factory() as session:
         await session.execute(
             update(Order)
@@ -86,7 +86,6 @@ async def test_create_order_derives_customer_from_auth_and_validates_idempotency
     assert order["payment_status"] == "UNPAID"
     assert order["customer_id"] == str(customer.id)
 
-    # Identical retry returns original order with HTTP 200.
     replay_res = await db_client.post(
         "/api/orders",
         json=_order_payload(restaurant.id),
@@ -99,7 +98,6 @@ async def test_create_order_derives_customer_from_auth_and_validates_idempotency
     assert replay_res.headers.get("Idempotency-Replayed") == "true"
     assert replay_res.json()["id"] == order["id"]
 
-    # Same key with different payload returns HTTP 409.
     conflict_res = await db_client.post(
         "/api/orders",
         json=_order_payload(restaurant.id, total="499.00"),
@@ -147,7 +145,6 @@ async def test_unpaid_acceptance_rejected_and_full_lifecycle_succeeds(
     assert create_res.status_code == 201
     order_id = UUID(create_res.json()["id"])
 
-    # Unpaid order cannot move to ACCEPTED.
     unpaid_accept = await db_client.post(
         f"/api/orders/{order_id}/status",
         json={"status": "ACCEPTED"},
@@ -156,7 +153,6 @@ async def test_unpaid_acceptance_rejected_and_full_lifecycle_succeeds(
     assert unpaid_accept.status_code == 409
     assert unpaid_accept.json()["error"]["code"] == "PAYMENT_REQUIRED"
 
-    # Illegal skip PLACED -> READY is rejected.
     skip_res = await db_client.post(
         f"/api/orders/{order_id}/status",
         json={"status": "READY"},
@@ -195,7 +191,6 @@ async def test_unpaid_acceptance_rejected_and_full_lifecycle_succeeds(
     assert rider_pickup.status_code == 403
     assert rider_pickup.json()["error"]["code"] == "ORDER_ACCESS_DENIED"
 
-    # ADMIN advances PICKED_UP -> DELIVERED while rider assignment is not yet implemented.
     for target in ("PICKED_UP", "DELIVERED"):
         res = await db_client.post(
             f"/api/orders/{order_id}/status",
@@ -205,7 +200,6 @@ async def test_unpaid_acceptance_rejected_and_full_lifecycle_succeeds(
         assert res.status_code == 200
         assert res.json()["status"] == target
 
-    # Terminal DELIVERED rejects further transitions.
     after_delivered = await db_client.post(
         f"/api/orders/{order_id}/status",
         json={"status": "CANCELLED"},

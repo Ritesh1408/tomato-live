@@ -117,7 +117,6 @@ async def test_rider_location_auth_rbac_and_validation(
     restaurant = await create_test_user(role=UserRole.RESTAURANT, label="rest1")
     admin = await create_test_user(role=UserRole.ADMIN, label="adm1")
 
-    # Unauthenticated -> 401
     unauth = await db_client.post(
         f"/api/riders/{rider1.id}/location",
         json={"lat": 17.385, "lng": 78.486},
@@ -125,7 +124,6 @@ async def test_rider_location_auth_rbac_and_validation(
     assert unauth.status_code == 401
     assert unauth.json()["error"]["code"] == "MISSING_TOKEN"
 
-    # CUSTOMER and RESTAURANT -> 403
     for actor in (customer, restaurant):
         forbidden = await db_client.post(
             f"/api/riders/{rider1.id}/location",
@@ -158,7 +156,6 @@ async def test_rider_location_auth_rbac_and_validation(
         assert missing.status_code == 404
         assert missing.json()["error"]["code"] == "RIDER_NOT_FOUND"
 
-    # ADMIN may update an existing rider's location.
     admin_ok = await db_client.post(
         f"/api/riders/{rider2.id}/location",
         json={"lat": 17.401, "lng": 78.501, "accuracy": 8.5},
@@ -337,12 +334,10 @@ async def test_availability_semantics_staleness_and_isolation(
             locations=geo_repo,
             settings=db_settings,
         )
-        # Missing location -> offline.
         missing_status = await svc.get_effective_availability(rider_id=fresh_rider.id)
         assert missing_status.has_location is False
         assert missing_status.is_online is False
 
-    # Update fresh rider via API.
     f_res = await db_client.post(
         f"/api/riders/{fresh_rider.id}/location",
         json={"lat": 17.385, "lng": 78.486},

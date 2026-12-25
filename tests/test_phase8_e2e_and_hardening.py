@@ -106,7 +106,6 @@ async def test_full_end_to_end_order_dispatch_tracking_and_support_lifecycle(
     rest_h = {"Authorization": f"Bearer {rest_tok}"}
     rider_h = {"Authorization": f"Bearer {rider_tok}"}
 
-    # Track created users for cleanup via direct SQL delete at end of test.
     try:
         # 2. Create order + idempotent replay.
         idem_key = f"p8-e2e-{uuid4().hex}"
@@ -137,7 +136,6 @@ async def test_full_end_to_end_order_dispatch_tracking_and_support_lifecycle(
         pay_res = await db_client.post("/api/payments/webhook", content=raw_pay, headers=pay_headers)
         assert pay_res.status_code == 200 and pay_res.json()["payment_status"] == "PAID"
         assert pay_res.json()["order_status"] == "PLACED"
-        # Duplicate delivery is idempotent.
         pay_dup = await db_client.post("/api/payments/webhook", content=raw_pay, headers=pay_headers)
         assert pay_dup.status_code == 200 and pay_dup.json()["duplicate"] is True
 
@@ -162,7 +160,6 @@ async def test_full_end_to_end_order_dispatch_tracking_and_support_lifecycle(
         )
         await worker.run_once(block_ms=100)
 
-        # Verify bounded pagination parameters and `{"offers": [...]}` wrapper on GET /api/riders/{id}/offers.
         assert (await db_client.get(f"/api/riders/{rider_id}/offers?limit=500", headers=rider_h)).status_code == 422
         assert (await db_client.get(f"/api/riders/{rider_id}/offers?offset=1", headers=rider_h)).json() == {"offers": []}
         offers_body = (await db_client.get(f"/api/riders/{rider_id}/offers?limit=10&offset=0", headers=rider_h)).json()
@@ -211,7 +208,6 @@ async def test_full_end_to_end_order_dispatch_tracking_and_support_lifecycle(
         assert str(rider_id) not in sup_body["answer"]
         assert "minutes" not in sup_body["answer"].lower()
     finally:
-        # Clean up registered users and cascading/dependent records in FK order.
         from sqlalchemy import delete
         from app.models.dispatch import DispatchJob, RiderOffer
         from app.models.payment_webhook_event import PaymentWebhookEvent
@@ -356,7 +352,6 @@ async def test_cancel_missing_location_job_and_bounded_dispatch_stream_maxlen(
         job_after = await DispatchRepository(session).get_by_order_id(order_id)
         assert job_after is not None and job_after.status == DispatchJobStatus.CANCELLED
 
-    # Verify bounded Redis Stream MAXLEN ~ trims entries cleanly.
     bounded_queue = DispatchQueue(
         db_redis_client,
         key_prefix=f"{db_settings.redis_key_prefix}-maxlen",

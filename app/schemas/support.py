@@ -68,7 +68,7 @@ class SupportChatResponse(BaseModel):
     provider_degraded: bool = False
 
 
-# --- Strict tool argument schemas (`extra="forbid"` rejects spoofed customer_id/SQL/URLs) ---
+# extra="forbid" rejects spoofed customer_id, SQL, or URL arguments.
 
 
 class GetCustomerOrdersArgs(BaseModel):
@@ -85,9 +85,6 @@ class OrderIdToolArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     order_id: UUID
-
-
-# --- Customer-safe tool output schemas ---
 
 
 class CustomerOrderSummary(BaseModel):

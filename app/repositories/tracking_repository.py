@@ -180,7 +180,6 @@ class TrackingEventRepository:
                 break
 
         if not cursor_found:
-            # Verify whether the cursor predates the oldest retained stream entry.
             oldest = await self._redis.xrange(stream_key, min="-", max="+", count=1)
             if oldest:
                 oldest_parsed = parse_stream_id(str(oldest[0][0]))

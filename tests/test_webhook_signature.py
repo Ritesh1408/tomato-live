@@ -37,7 +37,6 @@ def test_valid_signature_and_20_char_secret_format() -> None:
     )
     assert verified.timestamp == now
 
-    # Exact tolerance boundaries are accepted.
     verify_webhook_signature(
         raw_body=body,
         signature_header=_sign(body, now - 300, secret),

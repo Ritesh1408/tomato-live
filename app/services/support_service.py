@@ -315,7 +315,6 @@ class SupportService:
         if forced_esc:
             escalation_required = True
 
-        # Persist bounded conversation turns (best-effort when Redis configured).
         if self._conversations.is_configured:
             try:
                 await self._conversations.append_turn(

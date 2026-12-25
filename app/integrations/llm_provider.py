@@ -279,7 +279,6 @@ class DeterministicMockLLMProvider:
         timeout_seconds: float,
     ) -> LLMResponse:
         _ = (tools, max_output_tokens, timeout_seconds)
-        # Find the most recent user message and any tool outputs produced after it.
         last_user_idx = -1
         for idx, msg in enumerate(messages):
             if msg.role == "user":
@@ -291,7 +290,6 @@ class DeterministicMockLLMProvider:
         lower = user_text.lower()
         tool_messages = [m for m in messages[last_user_idx + 1 :] if m.role == "tool"]
 
-        # Step 1: Decide which allowlisted tools to call first.
         if not tool_messages:
             if _looks_like_unsupported_mutation(lower):
                 return LLMResponse(
@@ -320,7 +318,6 @@ class DeterministicMockLLMProvider:
                 finish_reason="tool_calls",
             )
 
-        # Step 2: If only `get_customer_orders` ran, inspect the latest order for details/tracking.
         if len(tool_messages) == 1 and tool_messages[0].name == "get_customer_orders":
             orders_data = _safe_json(tool_messages[0].content)
             if isinstance(orders_data, list) and orders_data:
@@ -333,7 +330,6 @@ class DeterministicMockLLMProvider:
                 text="I could not find any recent orders on your account. Please share a valid order ID or contact support if you need help."
             )
 
-        # Step 3: Synthesize a strictly factual summary from returned tool outputs.
         return LLMResponse(text=_summarize_tool_results(tool_messages))
 
 
@@ -488,7 +484,6 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
             base_url=settings.support_llm_base_url,
             model_name=settings.support_llm_model,
         )
-    # choice == "auto"
     if api_key:
         return OpenAICompatibleLLMProvider(
             api_key=api_key,

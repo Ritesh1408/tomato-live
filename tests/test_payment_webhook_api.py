@@ -99,7 +99,6 @@ async def test_valid_payment_marks_paid_leaves_placed_and_unlocks_state_machine(
         total="499.00",
     )
 
-    # Unpaid order cannot be accepted.
     unpaid_res = await db_client.post(
         f"/api/orders/{order_id}/status",
         json={"status": "ACCEPTED"},
@@ -114,7 +113,6 @@ async def test_valid_payment_marks_paid_leaves_placed_and_unlocks_state_machine(
     sig_hex = headers["X-Signature"].split("v1=")[1]
 
     with caplog.at_level(logging.DEBUG):
-        # No JWT Authorization header is supplied.
         res = await db_client.post("/api/payments/webhook", content=body, headers=headers)
 
     assert res.status_code == 200
@@ -141,7 +139,6 @@ async def test_valid_payment_marks_paid_leaves_placed_and_unlocks_state_machine(
     assert get_res.json()["status"] == "PLACED"
     assert get_res.json()["payment_status"] == "PAID"
 
-    # Now order proceeds through the full existing state machine.
     for actor, target in (
         (restaurant, "ACCEPTED"),
         (restaurant, "READY"),
@@ -293,7 +290,6 @@ async def test_amount_mismatch_unknown_order_and_failed_processing_leave_no_even
     )
     assert nan_res.status_code == 400
 
-    # Boolean amount must be rejected.
     bool_body = (
         f'{{"id":"{test_event_prefix}-bool","type":"payment.succeeded",'
         f'"data":{{"order_id":"{order_id}","amount":true}}}}'
@@ -350,7 +346,6 @@ async def test_duplicate_and_concurrent_webhooks_are_idempotent(
     event_id = f"{test_event_prefix}-conc"
     body = _webhook_bytes(event_id=event_id, order_id=order_id, amount=325.50)
 
-    # 5 concurrent identical deliveries.
     responses = await asyncio.gather(
         *(
             db_client.post(
@@ -366,7 +361,6 @@ async def test_duplicate_and_concurrent_webhooks_are_idempotent(
     assert statuses.count("processed") == 1
     assert statuses.count("duplicate") == 4
 
-    # Sequential replay returns duplicate without error.
     replay_res = await db_client.post(
         "/api/payments/webhook",
         content=body,
@@ -491,7 +485,6 @@ async def test_unsupported_event_cancelled_and_refunded_guards(
     assert unsup_dup.status_code == 200
     assert unsup_dup.json()["status"] == "duplicate"
 
-    # Order stays UNPAID after unsupported event.
     async with db_session_factory() as session:
         o = (await session.execute(select(Order).where(Order.id == order_id))).scalar_one()
         assert o.payment_status == PaymentStatus.UNPAID
@@ -735,7 +728,6 @@ async def test_audit_regressions_no_db_on_bad_sig_dup_headers_and_json_edge_case
     assert sci_res.json()["status"] == "processed"
     assert sci_res.json()["payment_status"] == "PAID"
 
-    # Integer JSON amount (100) matches 100.00 order total cleanly.
     int_order_id = await _create_order(
         db_client,
         customer_headers=auth_headers(customer.id, customer.role),
@@ -755,7 +747,6 @@ async def test_audit_regressions_no_db_on_bad_sig_dup_headers_and_json_edge_case
     assert int_res.status_code == 200
     assert int_res.json()["status"] == "processed"
 
-    # FAILED payment_status rejects payment.succeeded without overwriting state.
     failed_order_id = await _create_order(
         db_client,
         customer_headers=auth_headers(customer.id, customer.role),

@@ -79,15 +79,11 @@ def test_eta_returns_none_for_missing_stale_terminal_and_missing_restaurant() ->
         now_epoch=now,
     )
 
-    # Missing rider location.
     assert service.estimate(order_status=OrderStatus.READY, rider_last_seen_epoch=None, **common).eta_minutes is None
-    # Stale rider location (>60s old).
     stale = service.estimate(order_status=OrderStatus.PICKED_UP, rider_last_seen_epoch=now - 60.1, **common)
     assert stale.eta_minutes is None and stale.is_live_location_used is False
-    # Excessive future skew (<-5s).
     skew = service.estimate(order_status=OrderStatus.PICKED_UP, rider_last_seen_epoch=now + 10.0, **common)
     assert skew.eta_minutes is None and skew.is_live_location_used is False
-    # Missing restaurant pickup coords before pickup.
     no_rest = service.estimate(
         order_status=OrderStatus.READY,
         delivery_lat=17.41,
@@ -100,7 +96,6 @@ def test_eta_returns_none_for_missing_stale_terminal_and_missing_restaurant() ->
         now_epoch=now,
     )
     assert no_rest.eta_minutes is None and no_rest.is_live_location_used is False
-    # Terminal orders.
     for terminal in (OrderStatus.DELIVERED, OrderStatus.CANCELLED):
         t_est = service.estimate(order_status=terminal, rider_last_seen_epoch=now, **common)
         assert t_est.eta_minutes is None

@@ -26,21 +26,19 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
-    # Application
     app_name: str = "Tomato Live"
     app_env: AppEnvironment = "development"
     app_version: str = "0.1.0"
     debug: bool = False
     api_v1_prefix: str = "/api/v1"
 
-    # Logging
     log_level: LogLevel = "INFO"
     log_format: LogFormat = "text"
 
-    # CORS (empty disables cross-origin requests by default)
+    # Empty disables cross-origin requests by default.
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
-    # PostgreSQL (no hardcoded credentials; required in staging/production)
+    # Required in staging/production.
     database_url: SecretStr | None = None
     db_echo: bool = False
     db_pool_size: int = Field(default=10, ge=1, le=100)
@@ -48,17 +46,15 @@ class Settings(BaseSettings):
     db_pool_recycle_seconds: int = Field(default=1800, ge=60)
     db_connect_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
 
-    # Redis (no hardcoded credentials; required in staging/production)
+    # Required in staging/production.
     redis_url: SecretStr | None = None
     redis_key_prefix: str = Field(default="tomato", min_length=1, max_length=64)
     redis_max_connections: int = Field(default=20, ge=1, le=500)
     redis_socket_timeout_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
 
-    # Rider location and availability
     rider_location_freshness_seconds: int = Field(default=60, ge=1, le=3600)
     default_rider_capacity: int = Field(default=2, ge=1, le=20)
 
-    # Dispatch and offer management
     dispatch_radius_km: float = Field(default=5.0, gt=0.0, le=100.0)
     dispatch_offer_timeout_seconds: int = Field(default=30, ge=5, le=600)
     dispatch_max_attempts: int = Field(default=5, ge=1, le=100)
@@ -67,7 +63,6 @@ class Settings(BaseSettings):
     dispatch_stream_maxlen: int = Field(default=50_000, ge=100, le=1_000_000)
     dispatch_worker_enabled: bool = False
 
-    # Live order tracking and ETA
     eta_avg_speed_kmh: float = Field(default=25.0, gt=0.0, le=200.0)
     eta_prep_buffer_minutes: float = Field(default=0.0, ge=0.0, le=120.0)
     tracking_heartbeat_seconds: float = Field(default=15.0, gt=0.05, le=120.0)
@@ -77,7 +72,6 @@ class Settings(BaseSettings):
     tracking_max_subscribers: int = Field(default=500, ge=1, le=100_000)
     tracking_max_connection_seconds: float = Field(default=1800.0, gt=0.1, le=86_400.0)
 
-    # AI-powered customer support (no hardcoded API keys)
     support_llm_provider: Literal["auto", "mock", "openai_compatible"] = "auto"
     support_llm_api_key: SecretStr | None = None
     support_llm_base_url: str = "https://api.openai.com/v1"
@@ -91,7 +85,6 @@ class Settings(BaseSettings):
     support_max_history_messages: int = Field(default=20, ge=2, le=100)
     support_conversation_ttl_seconds: int = Field(default=86_400, ge=60, le=604_800)
 
-    # Deterministic delivery delay classification thresholds
     delay_acceptance_threshold_seconds: int = Field(default=300, ge=30, le=7200)
     delay_prep_threshold_seconds: int = Field(default=900, ge=60, le=14400)
     delay_assignment_threshold_seconds: int = Field(default=180, ge=30, le=7200)
@@ -99,20 +92,18 @@ class Settings(BaseSettings):
     delay_stationary_distance_meters: float = Field(default=50.0, gt=0.0, le=5000.0)
     delay_eta_grace_minutes: float = Field(default=10.0, ge=0.0, le=120.0)
 
-    # Health check probes
     health_check_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 
-    # Evaluator actor provisioning hook (disabled by default; enable only for evaluator/test runs)
+    # Disabled by default; enable only for evaluator/test runs.
     eval_actors_enabled: bool = False
 
-    # Authentication / JWT (no hardcoded secrets; required in staging/production)
+    # Required in staging/production.
     jwt_secret_key: SecretStr | None = None
     jwt_algorithm: Literal["HS256"] = "HS256"
     jwt_access_token_expire_minutes: int = Field(default=60, ge=1, le=10080)
     jwt_issuer: str = Field(default="tomato-live", min_length=1, max_length=128)
 
-    # Payment webhooks (no hardcoded secrets; required in staging/production)
-    # Note: no 32-char minimum so shorter provider/evaluator secrets are accepted.
+    # Required in staging/production; no 32-char minimum for provider/evaluator secrets.
     payment_webhook_secret: SecretStr | None = None
     payment_webhook_tolerance_seconds: int = Field(default=300, ge=1, le=3600)
 

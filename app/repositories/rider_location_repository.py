@@ -152,8 +152,7 @@ class RiderLocationRepository:
         if accuracy is not None:
             meta_mapping["accuracy"] = repr(accuracy)
 
-        # WATCH meta_key + MULTI/EXEC keeps all three keys atomic and prevents
-        # an older concurrent update from overwriting a strictly newer timestamp.
+        # WATCH/MULTI keeps all three keys atomic and rejects strictly older updates.
         async with self._redis.pipeline(transaction=True) as pipe:
             for _attempt in range(5):
                 try:

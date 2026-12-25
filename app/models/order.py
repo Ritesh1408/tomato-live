@@ -38,7 +38,7 @@ class OrderStatus(StrEnum):
 
 
 class PaymentStatus(StrEnum):
-    """Payment settlement state for an order (confirmation arrives in Phase 3)."""
+    """Payment settlement state for an order."""
 
     UNPAID = "UNPAID"
     PAID = "PAID"
