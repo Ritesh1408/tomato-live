@@ -56,6 +56,7 @@ class TrackingEventPayload(BaseModel):
     location_timestamp: datetime | None = None
     eta_minutes: float | None = None
     eta_basis: Literal["haversine_straight_line"] | None = None
+    stops_ahead: int | None = None
     event_timestamp: datetime
 
 

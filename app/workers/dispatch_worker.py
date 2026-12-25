@@ -9,7 +9,7 @@ import logging
 import os
 import signal
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -25,6 +25,7 @@ from app.repositories.order_repository import OrderRepository
 from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
+from app.repositories.route_repository import RouteRepository
 from app.services.dispatch_service import DispatchService
 from app.services.surge_service import SurgeService
 
@@ -41,11 +42,16 @@ class DispatchWorker:
         redis_client: Redis,
         settings: Settings,
         consumer_name: str | None = None,
+        scoped_order_ids: set[UUID] | frozenset[UUID] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._redis = redis_client
         self._settings = settings
         self._consumer_name = consumer_name or f"worker-{os.getpid()}-{uuid4().hex[:8]}"
+        # Optional test-only order allowlist; production always passes None (global polling).
+        self._scoped_order_ids = (
+            frozenset(scoped_order_ids) if scoped_order_ids is not None else None
+        )
         self._queue = DispatchQueue(
             redis_client,
             key_prefix=settings.redis_key_prefix,
@@ -70,6 +76,7 @@ class DispatchWorker:
             queue=self._queue,
             settings=self._settings,
             surge_service=self._surge,
+            routes=RouteRepository(session),
         )
 
     async def refresh_surge_once(self) -> int:
@@ -97,10 +104,14 @@ class DispatchWorker:
             )
 
         async with self._session_factory() as session:
-            expired = await self._build_service(session).sweep_expired_offers()
+            expired = await self._build_service(session).sweep_expired_offers(
+                order_ids=self._scoped_order_ids
+            )
 
         async with self._session_factory() as session:
-            relayed = await self._build_service(session).relay_pending_jobs()
+            relayed = await self._build_service(session).relay_pending_jobs(
+                order_ids=self._scoped_order_ids
+            )
 
         reclaimed_msgs = await self._queue.reclaim_idle_messages(
             consumer_name=self._consumer_name,
@@ -125,6 +136,11 @@ class DispatchWorker:
         }
 
     async def _handle_message(self, message: DispatchQueueMessage) -> bool:
+        if (
+            self._scoped_order_ids is not None
+            and message.order_id not in self._scoped_order_ids
+        ):
+            return False
         try:
             async with self._session_factory() as session:
                 service = self._build_service(session)

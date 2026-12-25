@@ -69,16 +69,20 @@ class DispatchRepository:
         *,
         now: datetime,
         limit: int = 20,
+        order_ids: frozenset[UUID] | None = None,
     ) -> list[DispatchJob]:
         """Fetch due unpublished PENDING outbox rows for relay into Redis Streams."""
+        if order_ids is not None and not order_ids:
+            return []
+        stmt = select(DispatchJob).where(
+            DispatchJob.status == DispatchJobStatus.PENDING,
+            DispatchJob.published_at.is_(None),
+            DispatchJob.next_run_at <= now,
+        )
+        if order_ids is not None:
+            stmt = stmt.where(DispatchJob.order_id.in_(order_ids))
         stmt = (
-            select(DispatchJob)
-            .where(
-                DispatchJob.status == DispatchJobStatus.PENDING,
-                DispatchJob.published_at.is_(None),
-                DispatchJob.next_run_at <= now,
-            )
-            .order_by(DispatchJob.next_run_at.asc())
+            stmt.order_by(DispatchJob.next_run_at.asc())
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
@@ -90,8 +94,11 @@ class DispatchRepository:
         *,
         now: datetime,
         limit: int = 20,
+        order_ids: frozenset[UUID] | None = None,
     ) -> list[tuple[DispatchJob, float | None, float | None]]:
         """Lock due unpublished PENDING outbox rows and return restaurant pickup coords."""
+        if order_ids is not None and not order_ids:
+            return []
         stmt = (
             select(
                 DispatchJob,
@@ -105,7 +112,11 @@ class DispatchRepository:
                 DispatchJob.published_at.is_(None),
                 DispatchJob.next_run_at <= now,
             )
-            .order_by(DispatchJob.next_run_at.asc())
+        )
+        if order_ids is not None:
+            stmt = stmt.where(DispatchJob.order_id.in_(order_ids))
+        stmt = (
+            stmt.order_by(DispatchJob.next_run_at.asc())
             .limit(limit)
             .with_for_update(of=DispatchJob, skip_locked=True)
         )
@@ -278,17 +289,18 @@ class OfferRepository:
         *,
         now: datetime,
         limit: int = 50,
+        order_ids: frozenset[UUID] | None = None,
     ) -> list[UUID]:
         """Return distinct order IDs having expired PENDING offers."""
-        stmt = (
-            select(RiderOffer.order_id)
-            .where(
-                RiderOffer.status == OfferStatus.PENDING,
-                RiderOffer.expires_at <= now,
-            )
-            .distinct()
-            .limit(limit)
+        if order_ids is not None and not order_ids:
+            return []
+        stmt = select(RiderOffer.order_id).where(
+            RiderOffer.status == OfferStatus.PENDING,
+            RiderOffer.expires_at <= now,
         )
+        if order_ids is not None:
+            stmt = stmt.where(RiderOffer.order_id.in_(order_ids))
+        stmt = stmt.distinct().limit(limit)
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 

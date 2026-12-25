@@ -7,8 +7,10 @@ road-network or live-traffic routing accuracy.
 
 from dataclasses import dataclass
 import math
+from uuid import UUID
 
 from app.models.order import OrderStatus
+from app.models.route import StopType
 from app.repositories.rider_location_repository import haversine_km
 
 
@@ -19,6 +21,27 @@ class EtaEstimate:
     eta_minutes: float | None
     distance_remaining_km: float | None
     is_live_location_used: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RouteStopPoint:
+    """Minimal ordered pending stop representation for combined route ETA calculation."""
+
+    order_id: UUID
+    stop_type: StopType
+    sequence: int
+    latitude: float
+    longitude: float
+
+
+@dataclass(frozen=True, slots=True)
+class BatchedEtaEstimate:
+    """Result of a combined multi-stop ETA calculation for one order on an active route."""
+
+    eta_minutes: float | None
+    distance_remaining_km: float | None
+    is_live_location_used: bool
+    stops_ahead: int | None
 
 
 def _is_valid_lat_lng(lat: float | None, lng: float | None) -> bool:
@@ -132,4 +155,83 @@ class EtaService:
             eta_minutes=round(eta_raw, 1),
             distance_remaining_km=round(remaining_km, 3),
             is_live_location_used=True,
+        )
+
+    def estimate_batched(
+        self,
+        *,
+        order_status: OrderStatus,
+        target_order_id: UUID,
+        pending_stops: list[RouteStopPoint],
+        rider_lat: float | None,
+        rider_lng: float | None,
+        rider_last_seen_epoch: float | None,
+        now_epoch: float,
+        dwell_minutes: float = 2.0,
+    ) -> BatchedEtaEstimate:
+        """Compute ETA by walking ordered pending stops from the rider's fresh GPS position."""
+        if order_status in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
+            return BatchedEtaEstimate(
+                eta_minutes=None,
+                distance_remaining_km=None,
+                is_live_location_used=False,
+                stops_ahead=None,
+            )
+
+        if not _is_fresh_location(
+            last_seen_epoch=rider_last_seen_epoch,
+            now_epoch=now_epoch,
+            freshness_seconds=self._freshness_seconds,
+        ) or not _is_valid_lat_lng(rider_lat, rider_lng):
+            return BatchedEtaEstimate(
+                eta_minutes=None,
+                distance_remaining_km=None,
+                is_live_location_used=False,
+                stops_ahead=None,
+            )
+
+        assert rider_lat is not None and rider_lng is not None
+        ordered = sorted(pending_stops, key=lambda stop: stop.sequence)
+        curr_lat, curr_lng = rider_lat, rider_lng
+        total_km = 0.0
+        stops_ahead = 0
+        has_pending_pickup = False
+        found_target_dropoff = False
+
+        for stop in ordered:
+            if not _is_valid_lat_lng(stop.latitude, stop.longitude):
+                return BatchedEtaEstimate(
+                    eta_minutes=None,
+                    distance_remaining_km=None,
+                    is_live_location_used=False,
+                    stops_ahead=None,
+                )
+            total_km += haversine_km(curr_lat, curr_lng, stop.latitude, stop.longitude)
+            curr_lat, curr_lng = stop.latitude, stop.longitude
+            if stop.order_id == target_order_id and stop.stop_type == StopType.DROPOFF:
+                found_target_dropoff = True
+                break
+            stops_ahead += 1
+            if stop.stop_type == StopType.PICKUP:
+                has_pending_pickup = True
+
+        if not found_target_dropoff:
+            return BatchedEtaEstimate(
+                eta_minutes=None,
+                distance_remaining_km=None,
+                is_live_location_used=False,
+                stops_ahead=None,
+            )
+
+        safe_dwell = max(0.0, dwell_minutes) if math.isfinite(dwell_minutes) else 0.0
+        eta_raw = (
+            (total_km / self._avg_speed_kmh) * 60.0
+            + (stops_ahead * safe_dwell)
+            + (self._prep_buffer_minutes if has_pending_pickup else 0.0)
+        )
+        return BatchedEtaEstimate(
+            eta_minutes=round(eta_raw, 1),
+            distance_remaining_km=round(total_km, 3),
+            is_live_location_used=True,
+            stops_ahead=stops_ahead,
         )

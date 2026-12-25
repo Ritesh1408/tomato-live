@@ -18,6 +18,7 @@ from app.main import create_app
 from app.models.dispatch import DispatchJob, DispatchJobStatus, OfferStatus, RiderOffer
 from app.models.order import Order, OrderStatus
 from app.models.payment_webhook_event import PaymentWebhookEvent
+from app.models.route import DeliveryRoute, RouteStop
 from app.models.user import User
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.workers.dispatch_worker import DispatchWorker
@@ -161,17 +162,20 @@ async def test_evaluator_100_riders_300_orders_async_dispatch_workload(
             # 3. Verify 2 concurrent async DispatchWorkers + simulated riders accepting & delivering.
             t_disp0 = time.perf_counter()
             stop_workers = asyncio.Event()
+            scoped_orders = frozenset(all_order_ids)
             worker_1 = DispatchWorker(
                 session_factory=session_factory,
                 redis_client=redis_client,
                 settings=wl_settings,
                 consumer_name="wl-worker-1",
+                scoped_order_ids=scoped_orders,
             )
             worker_2 = DispatchWorker(
                 session_factory=session_factory,
                 redis_client=redis_client,
                 settings=wl_settings,
                 consumer_name="wl-worker-2",
+                scoped_order_ids=scoped_orders,
             )
             # Keep riders online with periodic GPS heartbeats every 20s (matching 60s freshness rule).
             async def _rider_heartbeats() -> None:
@@ -284,7 +288,10 @@ async def test_evaluator_100_riders_300_orders_async_dispatch_workload(
                         batch_tasks.append(_handle_offer(rid, oid_offer, oid_order))
 
                     if batch_tasks:
-                        await asyncio.gather(*batch_tasks)
+                        batch_results = await asyncio.gather(*batch_tasks, return_exceptions=True)
+                        for res in batch_results:
+                            if isinstance(res, BaseException):
+                                raise res
                     else:
                         await asyncio.sleep(0.1)
             finally:
@@ -299,6 +306,7 @@ async def test_evaluator_100_riders_300_orders_async_dispatch_workload(
                 redis_client=redis_client,
                 settings=wl_settings,
                 consumer_name="wl-worker-dup",
+                scoped_order_ids=scoped_orders,
             )
             await dup_worker.run_once(block_ms=100)
 
@@ -418,6 +426,13 @@ async def test_evaluator_100_riders_300_orders_async_dispatch_workload(
             )
             exp_order_id = UUID(ec_res.json()["id"])
             all_order_ids.append(exp_order_id)
+            exp_worker = DispatchWorker(
+                session_factory=session_factory,
+                redis_client=redis_client,
+                settings=wl_settings,
+                consumer_name="wl-worker-exp",
+                scoped_order_ids=frozenset({exp_order_id}),
+            )
             raw_exp_wh = json.dumps(
                 {
                     "id": f"evt-exp-{isolated_prefix}",
@@ -429,7 +444,7 @@ async def test_evaluator_100_riders_300_orders_async_dispatch_workload(
             assert (await client.post("/api/payments/webhook", content=raw_exp_wh, headers=_sign_webhook(raw_exp_wh, webhook_secret))).status_code == 200
             assert (await client.post(f"/api/orders/{exp_order_id}/status", json={"status": "ACCEPTED"}, headers=rest_headers)).status_code == 200
             assert (await client.post(f"/api/orders/{exp_order_id}/status", json={"status": "READY"}, headers=rest_headers)).status_code == 200
-            await dup_worker.run_once(block_ms=100)
+            await exp_worker.run_once(block_ms=100)
             async with session_factory() as s:
                 exp_offer = (
                     await s.execute(
@@ -457,11 +472,13 @@ async def test_evaluator_100_riders_300_orders_async_dispatch_workload(
         # Clean up strictly isolated workload DB rows and isolated Redis prefix keys.
         async with session_factory() as s:
             if all_order_ids:
+                await s.execute(delete(RouteStop).where(RouteStop.order_id.in_(all_order_ids)))
                 await s.execute(delete(PaymentWebhookEvent).where(PaymentWebhookEvent.order_id.in_(all_order_ids)))
                 await s.execute(delete(RiderOffer).where(RiderOffer.order_id.in_(all_order_ids)))
                 await s.execute(delete(DispatchJob).where(DispatchJob.order_id.in_(all_order_ids)))
                 await s.execute(delete(Order).where(Order.id.in_(all_order_ids)))
             if all_user_ids:
+                await s.execute(delete(DeliveryRoute).where(DeliveryRoute.rider_id.in_(all_user_ids)))
                 await s.execute(delete(User).where(User.id.in_(all_user_ids)))
             await s.commit()
 

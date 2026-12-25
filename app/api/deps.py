@@ -35,6 +35,7 @@ from app.repositories.payment_webhook_event_repository import (
 from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
+from app.repositories.route_repository import RouteRepository
 from app.repositories.tracking_repository import TrackingEventRepository
 from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
@@ -266,6 +267,13 @@ def get_tracking_service(
     )
 
 
+def get_route_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> RouteRepository:
+    """Provide a request-scoped RouteRepository."""
+    return RouteRepository(session)
+
+
 def get_order_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     orders: Annotated[OrderRepository, Depends(get_order_repository)],
@@ -274,6 +282,7 @@ def get_order_service(
     locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
     dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
     offers: Annotated[OfferRepository, Depends(get_offer_repository)],
+    routes: Annotated[RouteRepository, Depends(get_route_repository)],
     dispatch_queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
     tracking_publisher: Annotated[OrderTrackingPublisher, Depends(get_tracking_publisher)],
     settings: Annotated[Settings, Depends(get_app_settings)],
@@ -290,6 +299,8 @@ def get_order_service(
         restaurants=restaurants,
         locations=locations,
         tracking_publisher=tracking_publisher,
+        routes=routes,
+        route_intermediate_dwell_minutes=settings.route_intermediate_dwell_minutes,
     )
 
 
@@ -323,6 +334,7 @@ def get_rider_service(
     locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
     orders: Annotated[OrderRepository, Depends(get_order_repository)],
     restaurants: Annotated[RestaurantRepository, Depends(get_restaurant_repository)],
+    routes: Annotated[RouteRepository, Depends(get_route_repository)],
     tracking_publisher: Annotated[OrderTrackingPublisher, Depends(get_tracking_publisher)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> RiderService:
@@ -334,6 +346,7 @@ def get_rider_service(
         orders=orders,
         restaurants=restaurants,
         tracking_publisher=tracking_publisher,
+        routes=routes,
     )
 
 
@@ -373,6 +386,7 @@ def get_dispatch_service(
     locations: Annotated[RiderLocationRepository, Depends(get_rider_location_repository)],
     dispatch_jobs: Annotated[DispatchRepository, Depends(get_dispatch_repository)],
     offers: Annotated[OfferRepository, Depends(get_offer_repository)],
+    routes: Annotated[RouteRepository, Depends(get_route_repository)],
     queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
     tracking_publisher: Annotated[OrderTrackingPublisher, Depends(get_tracking_publisher)],
     surge_service: Annotated[SurgeService, Depends(get_surge_service)],
@@ -391,6 +405,7 @@ def get_dispatch_service(
         settings=settings,
         tracking_publisher=tracking_publisher,
         surge_service=surge_service,
+        routes=routes,
     )
 
 

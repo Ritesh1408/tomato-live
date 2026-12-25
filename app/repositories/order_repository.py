@@ -23,11 +23,16 @@ class OrderRepository:
         return result.scalar_one_or_none()
 
     async def get_by_id_for_update(self, order_id: UUID) -> Order | None:
-        """Fetch an order with a row-level `FOR UPDATE` lock for atomic transitions."""
+        """Fetch an order with a `FOR NO KEY UPDATE` lock for atomic transitions.
+
+        Uses `FOR NO KEY UPDATE` (never modifying `orders.id`) so PostgreSQL still
+        serializes all order mutations while allowing child `route_stops` FK checks
+        during concurrent route resequencing without deadlocking.
+        """
         stmt = (
             select(Order)
             .where(Order.id == order_id)
-            .with_for_update()
+            .suffix_with("FOR NO KEY UPDATE")
             .execution_options(populate_existing=True)
         )
         result = await self._session.execute(stmt)
@@ -130,7 +135,38 @@ class OrderRepository:
                 Order.status.in_((OrderStatus.READY, OrderStatus.PICKED_UP)),
             )
             .order_by(Order.created_at.asc())
+            .execution_options(populate_existing=True)
         )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def list_active_orders_by_riders(
+        self,
+        rider_ids: list[UUID],
+    ) -> dict[UUID, list[Order]]:
+        """Batch-fetch active assigned orders (`READY` or `PICKED_UP`) keyed by rider_id."""
+        if not rider_ids:
+            return {}
+        stmt = (
+            select(Order)
+            .where(
+                Order.assigned_rider_id.in_(rider_ids),
+                Order.status.in_((OrderStatus.READY, OrderStatus.PICKED_UP)),
+            )
+            .order_by(Order.created_at.asc())
+        )
+        result = await self._session.execute(stmt)
+        grouped: dict[UUID, list[Order]] = {}
+        for order in result.scalars().all():
+            if order.assigned_rider_id is not None:
+                grouped.setdefault(order.assigned_rider_id, []).append(order)
+        return grouped
+
+    async def list_by_ids(self, order_ids: list[UUID]) -> list[Order]:
+        """Batch-fetch orders by primary key UUIDs."""
+        if not order_ids:
+            return []
+        stmt = select(Order).where(Order.id.in_(order_ids))
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 

@@ -12,7 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.errors import ConflictError, ForbiddenError, NotFoundError
 from app.core.config import Settings
 from app.models.dispatch import DispatchJobStatus, OfferStatus, RiderOffer
-from app.models.order import OrderStatus, PaymentStatus
+from app.models.order import Order, OrderStatus, PaymentStatus
+from app.models.restaurant_profile import RestaurantProfile
+from app.models.route import RouteOriginMode, StopStatus, StopType
 from app.models.user import User, UserRole
 from app.repositories.dispatch_queue import DispatchQueue
 from app.repositories.dispatch_repository import DispatchRepository, OfferRepository
@@ -20,8 +22,16 @@ from app.repositories.order_repository import OrderRepository
 from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
+from app.repositories.route_repository import RouteRepository
 from app.schemas.dispatch import AcceptOfferResponse, RiderOfferResponse
 from app.schemas.tracking import TrackingEventName
+from app.services.eta_service import RouteStopPoint
+from app.services.route_batching import (
+    BatchOrderCandidate,
+    evaluate_batch_compatibility,
+    max_batch_size,
+    plan_solo_route_stops,
+)
 from app.services.surge_service import (
     SurgeDecision,
     SurgeLevel,
@@ -51,7 +61,7 @@ class DispatchService:
     """Coordinates durable dispatch, rider selection, expiry sweeps, and offer acceptance.
 
     Global deadlock-free lock acquisition order:
-        `orders` -> `rider_profiles` -> `dispatch_jobs` -> `rider_offers`
+        `orders` -> `rider_profiles` -> `dispatch_jobs` -> `rider_offers` -> `delivery_routes`
     """
 
     def __init__(
@@ -68,6 +78,7 @@ class DispatchService:
         settings: Settings,
         tracking_publisher: OrderTrackingPublisher | None = None,
         surge_service: SurgeService | None = None,
+        routes: RouteRepository | None = None,
     ) -> None:
         self._session = session
         self._orders = orders
@@ -80,6 +91,7 @@ class DispatchService:
         self._settings = settings
         self._tracking_publisher = tracking_publisher
         self._surge = surge_service
+        self._routes = routes
 
     async def process_dispatch_job(self, *, order_id: UUID) -> DispatchOutcome:
         """Process one dispatch cycle for `order_id` idempotently under row locks."""
@@ -182,6 +194,12 @@ class DispatchService:
 
         origin_lat = float(restaurant_profile.pickup_latitude)
         origin_lng = float(restaurant_profile.pickup_longitude)
+        batching_enabled = self._settings.route_batching_enabled and self._routes is not None
+        candidate_order = (
+            self._to_batch_candidate(order=order, restaurant_profile=restaurant_profile)
+            if batching_enabled
+            else None
+        )
 
         if not self._locations.is_configured:
             return await self._schedule_retry_or_fail(
@@ -211,9 +229,9 @@ class DispatchService:
 
         offered_rider_ids = await self._offers.list_offered_rider_ids_for_order(order_id)
         selected = None
-        selected_rank: tuple[int, float, float, str] | None = None
+        selected_rank: tuple[int, int, float, float, str] | None = None
         fallback_selected = None
-        fallback_rank: tuple[int, float, float, str] | None = None
+        fallback_rank: tuple[int, int, float, float, str] | None = None
         candidate_count = 0
         use_surge_ranking = (
             surge_decision.ranking_mode == "surge_fair" and self._surge is not None
@@ -245,6 +263,35 @@ class DispatchService:
                     profile_ids,
                     now=db_now,
                 )
+                active_orders_by_rider: dict[UUID, list[Order]] = {}
+                active_rest_profiles: dict[UUID, RestaurantProfile] = {}
+                active_pickup_times = {}
+                active_route_order_counts: dict[UUID, int] = {}
+                if batching_enabled and self._routes is not None:
+                    busy_ids = [
+                        rid for rid in profile_ids if active_counts.get(rid, 0) >= 1
+                    ]
+                    if busy_ids:
+                        active_orders_by_rider = await self._orders.list_active_orders_by_riders(
+                            busy_ids
+                        )
+                        active_route_order_counts = (
+                            await self._routes.get_distinct_order_counts_by_active_rider_ids(
+                                busy_ids
+                            )
+                        )
+                        active_order_ids = [
+                            o.id for rows in active_orders_by_rider.values() for o in rows
+                        ]
+                        active_rest_ids = list(
+                            {o.restaurant_id for rows in active_orders_by_rider.values() for o in rows}
+                        )
+                        active_rest_profiles = await self._restaurants.get_profiles_by_user_ids(
+                            active_rest_ids
+                        )
+                        active_pickup_times = await self._routes.get_completed_pickup_times_by_orders(
+                            active_order_ids
+                        )
                 last_offered_epochs = (
                     await self._surge.get_last_offered_epochs(profile_ids)
                     if use_surge_ranking and self._surge is not None
@@ -258,8 +305,48 @@ class DispatchService:
                     if profile is None:
                         continue
                     active_count = active_counts.get(candidate.rider_id, 0)
-                    if active_count >= profile.capacity:
+                    effective_cap = (
+                        max_batch_size(profile.capacity, self._settings.route_max_orders)
+                        if batching_enabled
+                        else profile.capacity
+                    )
+                    if active_count >= effective_cap:
                         continue
+
+                    same_rest_penalty = 0
+                    if batching_enabled and active_count >= 1 and candidate_order is not None:
+                        if active_route_order_counts.get(candidate.rider_id, 0) >= effective_cap:
+                            continue
+                        existing_models = active_orders_by_rider.get(candidate.rider_id, [])
+                        existing_candidates = [
+                            self._to_batch_candidate(
+                                order=ex_order,
+                                restaurant_profile=active_rest_profiles.get(ex_order.restaurant_id),
+                                picked_up_at=active_pickup_times.get(ex_order.id)
+                                or (ex_order.updated_at if ex_order.status == OrderStatus.PICKED_UP else None),
+                            )
+                            for ex_order in existing_models
+                        ]
+                        compat = evaluate_batch_compatibility(
+                            existing_orders=existing_candidates,
+                            candidate=candidate_order,
+                            rider_capacity=profile.capacity,
+                            now=db_now,
+                            rider_lat=candidate.lat,
+                            rider_lng=candidate.lng,
+                            max_orders=self._settings.route_max_orders,
+                            max_pickup_distance_km=self._settings.route_max_pickup_distance_km,
+                            max_detour_km=self._settings.route_max_detour_km,
+                            max_detour_minutes=self._settings.route_max_detour_minutes,
+                            max_dropoff_separation_km=self._settings.route_max_dropoff_separation_km,
+                            max_picked_up_age_seconds=self._settings.route_max_picked_up_age_seconds,
+                            avg_speed_kmh=self._settings.eta_avg_speed_kmh,
+                            intermediate_dwell_minutes=self._settings.route_intermediate_dwell_minutes,
+                        )
+                        if not compat.compatible:
+                            continue
+                        same_rest_penalty = 0 if compat.same_restaurant else 1
+
                     candidate_count += 1
                     total_load = active_count + pending_counts.get(candidate.rider_id, 0)
                     fair_distance = (
@@ -275,11 +362,12 @@ class DispatchService:
                     )
                     rank = (
                         total_load,
+                        same_rest_penalty,
                         fair_distance,
                         candidate.distance_km,
                         str(candidate.rider_id),
                     )
-                    if total_load < profile.capacity:
+                    if total_load < effective_cap:
                         if selected_rank is None or rank < selected_rank:
                             selected = candidate
                             selected_rank = rank
@@ -413,9 +501,16 @@ class DispatchService:
         )
         return DispatchOutcome(result="retry_scheduled", order_id=order_id)
 
-    async def relay_pending_jobs(self, *, limit: int = 20) -> int:
+    async def relay_pending_jobs(
+        self,
+        *,
+        limit: int = 20,
+        order_ids: frozenset[UUID] | None = None,
+    ) -> int:
         """Publish unpublished due PENDING outbox jobs to the Redis Stream."""
         if self._queue is None or not self._queue.is_configured:
+            return 0
+        if order_ids is not None and not order_ids:
             return 0
         await self._queue.ensure_group()
         db_now = await self._dispatch_jobs.db_now()
@@ -423,6 +518,7 @@ class DispatchService:
             job_rows = await self._dispatch_jobs.list_unpublished_ready_jobs_with_coords(
                 now=db_now,
                 limit=limit,
+                order_ids=order_ids,
             )
             if not job_rows:
                 await self._session.commit()
@@ -464,7 +560,11 @@ class DispatchService:
             )
             jobs = [item[1] for item in scored_jobs]
         else:
-            jobs = await self._dispatch_jobs.list_unpublished_ready_jobs(now=db_now, limit=limit)
+            jobs = await self._dispatch_jobs.list_unpublished_ready_jobs(
+                now=db_now,
+                limit=limit,
+                order_ids=order_ids,
+            )
             if not jobs:
                 await self._session.commit()
                 return 0
@@ -488,14 +588,25 @@ class DispatchService:
         await self._session.commit()
         return published
 
-    async def sweep_expired_offers(self, *, limit: int = 50) -> int:
+    async def sweep_expired_offers(
+        self,
+        *,
+        limit: int = 50,
+        order_ids: frozenset[UUID] | None = None,
+    ) -> int:
         """Expire overdue PENDING offers and mark their dispatch jobs ready for redispatch."""
+        if order_ids is not None and not order_ids:
+            return 0
         db_now = await self._dispatch_jobs.db_now()
-        order_ids = await self._offers.list_expired_pending_order_ids(now=db_now, limit=limit)
+        expired_order_ids = await self._offers.list_expired_pending_order_ids(
+            now=db_now,
+            limit=limit,
+            order_ids=order_ids,
+        )
         await self._session.commit()
 
         expired_count = 0
-        for order_id in order_ids:
+        for order_id in expired_order_ids:
             order = await self._orders.get_by_id_for_update(order_id)
             if order is None:
                 await self._session.rollback()
@@ -597,7 +708,15 @@ class DispatchService:
                 code="OFFER_ACCESS_DENIED",
             )
 
-        # Acquire locks strictly in global order to prevent deadlocks.
+        # Read rider GPS snapshot best-effort before acquiring DB locks so Redis outages never stall or fail acceptance.
+        pre_rider_snapshot = None
+        if self._locations.is_configured:
+            try:
+                pre_rider_snapshot = await self._locations.get_location_snapshot(rider_id)
+            except (RedisError, OSError, TimeoutError):
+                pre_rider_snapshot = None
+
+        # Acquire locks strictly in global order: orders -> rider_profiles -> dispatch_jobs -> rider_offers -> delivery_routes.
         order = await self._orders.get_by_id_for_update(order_id)
         if order is None:
             await self._session.rollback()
@@ -684,13 +803,176 @@ class DispatchService:
                 code="RIDER_UNAVAILABLE",
             )
 
+        batching_enabled = self._settings.route_batching_enabled and self._routes is not None
+        active_route_bundle = None
+        if batching_enabled and self._routes is not None:
+            active_route_bundle = await self._routes.get_active_route_for_rider_for_update(
+                rider_id
+            )
+
         active_count = await self._orders.count_active_assignments_for_rider(rider_id)
-        if active_count >= rider_profile.capacity:
+        effective_cap = (
+            max_batch_size(rider_profile.capacity, self._settings.route_max_orders)
+            if batching_enabled
+            else rider_profile.capacity
+        )
+        if active_count >= effective_cap:
             await self._session.rollback()
             raise ConflictError(
                 message="Rider has reached maximum active order capacity.",
                 code="RIDER_AT_CAPACITY",
             )
+
+        sibling_order_ids: list[UUID] = []
+        planned_pending_stops: list[RouteStopPoint] | None = None
+        if batching_enabled and self._routes is not None:
+            restaurant_profile = await self._restaurants.get_active_profile_by_user_id(
+                order.restaurant_id
+            )
+            candidate_order = self._to_batch_candidate(
+                order=order,
+                restaurant_profile=restaurant_profile,
+            )
+            if active_count == 0:
+                if (
+                    candidate_order.pickup_lat is None
+                    or candidate_order.pickup_lng is None
+                ):
+                    await self._reject_incompatible_offer(
+                        order=order,
+                        job=job,
+                        offer=offer,
+                        db_now=db_now,
+                        reason="MISSING_COORDINATES",
+                    )
+                solo_stops = plan_solo_route_stops(candidate_order)
+                await self._routes.create_route_with_stops(
+                    rider_id=rider_id,
+                    origin_mode=RouteOriginMode.SINGLE,
+                    stops=solo_stops,
+                )
+                planned_pending_stops = [
+                    RouteStopPoint(
+                        order_id=s.order_id,
+                        stop_type=s.stop_type,
+                        sequence=s.sequence,
+                        latitude=s.latitude,
+                        longitude=s.longitude,
+                    )
+                    for s in solo_stops
+                ]
+            else:
+                # Count only active or delivered orders so cancelled orders release batching capacity.
+                if active_route_bundle is not None:
+                    non_cancelled_route_orders = {
+                        s.order_id
+                        for s in active_route_bundle[1]
+                        if s.status == StopStatus.PENDING
+                        or (
+                            s.stop_type == StopType.DROPOFF
+                            and s.status == StopStatus.COMPLETED
+                        )
+                    }
+                    if (
+                        order_id not in non_cancelled_route_orders
+                        and len(non_cancelled_route_orders) >= effective_cap
+                    ):
+                        await self._reject_incompatible_offer(
+                            order=order,
+                            job=job,
+                            offer=offer,
+                            db_now=db_now,
+                            reason="MAX_BATCH_SIZE_REACHED",
+                        )
+                # Non-locking read AFTER locking delivery_routes avoids sibling deadlock and sees committed cancellations.
+                existing_orders = await self._orders.list_active_orders_for_rider(rider_id)
+                existing_rest_profiles = await self._restaurants.get_profiles_by_user_ids(
+                    list({o.restaurant_id for o in existing_orders})
+                )
+                pickup_times_by_order: dict[UUID, object] = {}
+                if active_route_bundle is not None:
+                    for stop in active_route_bundle[1]:
+                        if (
+                            stop.stop_type == StopType.PICKUP
+                            and stop.status == StopStatus.COMPLETED
+                            and stop.completed_at is not None
+                        ):
+                            pickup_times_by_order[stop.order_id] = stop.completed_at
+                existing_candidates = [
+                    self._to_batch_candidate(
+                        order=ex,
+                        restaurant_profile=existing_rest_profiles.get(ex.restaurant_id),
+                        picked_up_at=pickup_times_by_order.get(ex.id)  # type: ignore[arg-type]
+                        or (ex.updated_at if ex.status == OrderStatus.PICKED_UP else None),
+                    )
+                    for ex in existing_orders
+                ]
+                fresh_rider_lat = None
+                fresh_rider_lng = None
+                if pre_rider_snapshot is not None:
+                    age_s = db_now.timestamp() - pre_rider_snapshot.last_seen_epoch
+                    if -5.0 <= age_s <= float(self._settings.rider_location_freshness_seconds):
+                        fresh_rider_lat = pre_rider_snapshot.lat
+                        fresh_rider_lng = pre_rider_snapshot.lng
+                compat = evaluate_batch_compatibility(
+                    existing_orders=existing_candidates,
+                    candidate=candidate_order,
+                    rider_capacity=rider_profile.capacity,
+                    now=db_now,
+                    rider_lat=fresh_rider_lat,
+                    rider_lng=fresh_rider_lng,
+                    max_orders=self._settings.route_max_orders,
+                    max_pickup_distance_km=self._settings.route_max_pickup_distance_km,
+                    max_detour_km=self._settings.route_max_detour_km,
+                    max_detour_minutes=self._settings.route_max_detour_minutes,
+                    max_dropoff_separation_km=self._settings.route_max_dropoff_separation_km,
+                    max_picked_up_age_seconds=self._settings.route_max_picked_up_age_seconds,
+                    avg_speed_kmh=self._settings.eta_avg_speed_kmh,
+                    intermediate_dwell_minutes=self._settings.route_intermediate_dwell_minutes,
+                )
+                if not compat.compatible:
+                    await self._reject_incompatible_offer(
+                        order=order,
+                        job=job,
+                        offer=offer,
+                        db_now=db_now,
+                        reason=compat.reason,
+                    )
+
+                sibling_order_ids = [ex.id for ex in existing_orders if ex.id != order_id]
+                if active_route_bundle is not None:
+                    ordered_stops = await self._routes.add_order_stops_and_resequence(
+                        route=active_route_bundle[0],
+                        existing_stops=active_route_bundle[1],
+                        candidate_order_id=order_id,
+                        planned_pending_stops=compat.stops,
+                    )
+                    planned_pending_stops = [
+                        RouteStopPoint(
+                            order_id=s.order_id,
+                            stop_type=s.stop_type,
+                            sequence=s.sequence,
+                            latitude=float(s.latitude),
+                            longitude=float(s.longitude),
+                        )
+                        for s in ordered_stops
+                    ]
+                else:
+                    await self._routes.create_route_with_stops(
+                        rider_id=rider_id,
+                        origin_mode=RouteOriginMode.BATCHED,
+                        stops=compat.stops,
+                    )
+                    planned_pending_stops = [
+                        RouteStopPoint(
+                            order_id=s.order_id,
+                            stop_type=s.stop_type,
+                            sequence=s.sequence,
+                            latitude=s.latitude,
+                            longitude=s.longitude,
+                        )
+                        for s in compat.stops
+                    ]
 
         # Atomic assignment: keep order.status == READY (separate from physical pickup).
         order.assigned_rider_id = rider_id
@@ -708,29 +990,43 @@ class DispatchService:
 
         await self._session.commit()
         logger.info(
-            "rider_offer_accepted offer_id=%s order_id=%s rider_id=%s",
+            "rider_offer_accepted offer_id=%s order_id=%s rider_id=%s batched=%s",
             offer_id,
             order_id,
             rider_id,
+            bool(sibling_order_ids),
         )
         if self._tracking_publisher is not None and self._tracking_publisher.is_configured:
             try:
                 restaurant_profile = await self._restaurants.get_active_profile_by_user_id(
                     order.restaurant_id
                 )
-                rider_snapshot = None
-                if self._locations.is_configured:
-                    try:
-                        rider_snapshot = await self._locations.get_location_snapshot(rider_id)
-                    except (RedisError, OSError, TimeoutError):
-                        rider_snapshot = None
                 await self._tracking_publisher.publish_order_event(
                     order=order,
                     event_name=TrackingEventName.RIDER_ASSIGNED,
                     restaurant_profile=restaurant_profile,
-                    rider_snapshot=rider_snapshot,
+                    rider_snapshot=pre_rider_snapshot,
                     now=db_now,
+                    pending_stops=planned_pending_stops,
+                    dwell_minutes=self._settings.route_intermediate_dwell_minutes,
                 )
+                if sibling_order_ids and planned_pending_stops:
+                    siblings = await self._orders.list_by_ids(sibling_order_ids)
+                    sib_profiles = await self._restaurants.get_profiles_by_user_ids(
+                        list({s.restaurant_id for s in siblings})
+                    )
+                    for sibling in siblings:
+                        if sibling.status in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
+                            continue
+                        await self._tracking_publisher.publish_order_event(
+                            order=sibling,
+                            event_name=TrackingEventName.RIDER_LOCATION_UPDATED,
+                            restaurant_profile=sib_profiles.get(sibling.restaurant_id),
+                            rider_snapshot=pre_rider_snapshot,
+                            now=db_now,
+                            pending_stops=planned_pending_stops,
+                            dwell_minutes=self._settings.route_intermediate_dwell_minutes,
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "dispatch_tracking_publish_failed order_id=%s error_type=%s",
@@ -803,6 +1099,74 @@ class DispatchService:
             rider_id,
         )
         return offer
+
+    @staticmethod
+    def _to_batch_candidate(
+        *,
+        order: Order,
+        restaurant_profile: RestaurantProfile | None,
+        picked_up_at: object | None = None,
+    ) -> BatchOrderCandidate:
+        pickup_lat = (
+            float(restaurant_profile.pickup_latitude)
+            if restaurant_profile is not None and restaurant_profile.pickup_latitude is not None
+            else None
+        )
+        pickup_lng = (
+            float(restaurant_profile.pickup_longitude)
+            if restaurant_profile is not None and restaurant_profile.pickup_longitude is not None
+            else None
+        )
+        return BatchOrderCandidate(
+            order_id=order.id,
+            restaurant_id=order.restaurant_id,
+            status=order.status,
+            payment_status=order.payment_status,
+            assigned_rider_id=order.assigned_rider_id,
+            pickup_lat=pickup_lat,
+            pickup_lng=pickup_lng,
+            delivery_lat=float(order.delivery_latitude),
+            delivery_lng=float(order.delivery_longitude),
+            pickup_completed=order.status == OrderStatus.PICKED_UP,
+            picked_up_at=picked_up_at,  # type: ignore[arg-type]
+        )
+
+    async def _reject_incompatible_offer(
+        self,
+        *,
+        order: Order,
+        job: object | None,
+        offer: RiderOffer,
+        db_now: object,
+        reason: str,
+    ) -> None:
+        """Cancel an incompatible pending offer, re-queue dispatch safely, and raise 409."""
+        offer.status = OfferStatus.CANCELLED
+        offer.responded_at = db_now  # type: ignore[assignment]
+        publish_job_id: UUID | None = None
+        if (
+            job is not None
+            and order.status == OrderStatus.READY
+            and order.assigned_rider_id is None
+        ):
+            job.status = DispatchJobStatus.PENDING  # type: ignore[attr-defined]
+            job.published_at = None  # type: ignore[attr-defined]
+            job.next_run_at = db_now  # type: ignore[attr-defined]
+            job.last_error = f"BATCH_INCOMPATIBLE:{reason}"  # type: ignore[attr-defined]
+            publish_job_id = job.id  # type: ignore[attr-defined]
+        await self._session.commit()
+        if publish_job_id is not None:
+            await self._try_publish_job(publish_job_id, order.id)
+        logger.info(
+            "rider_offer_batch_incompatible offer_id=%s order_id=%s reason=%s",
+            offer.id,
+            order.id,
+            reason,
+        )
+        raise ConflictError(
+            message=f"Proposed route batch is no longer compatible ({reason}).",
+            code="BATCH_INCOMPATIBLE",
+        )
 
     async def _try_publish_job(self, job_id: UUID, order_id: UUID) -> None:
         """Best-effort fast-path publish to Redis Stream after DB commit."""

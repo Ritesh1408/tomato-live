@@ -23,6 +23,7 @@ from app.repositories.rider_location_repository import (
     RiderLocationRepository,
     StoredRiderLocation,
 )
+from app.repositories.route_repository import RouteRepository
 from app.repositories.tracking_repository import (
     StoredTrackingEvent,
     TrackingEventRepository,
@@ -36,7 +37,7 @@ from app.schemas.tracking import (
     TrackingStatus,
     derive_tracking_status,
 )
-from app.services.eta_service import EtaService
+from app.services.eta_service import EtaService, RouteStopPoint
 from app.services.tracking_hub import HubMessage, OrderTrackingHub
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,7 @@ def _sanitize_event_payload(
     is_terminal = order_status in _TERMINAL_ORDER_STATUSES
     if is_terminal:
         changed = False
-        for key in ("rider_location", "location_timestamp", "eta_minutes", "eta_basis"):
+        for key in ("rider_location", "location_timestamp", "eta_minutes", "eta_basis", "stops_ahead"):
             if parsed.get(key) is not None:
                 parsed[key] = None
                 changed = True
@@ -126,6 +127,7 @@ def _sanitize_event_payload(
             parsed["location_timestamp"] = None
             parsed["eta_minutes"] = None
             parsed["eta_basis"] = None
+            parsed["stops_ahead"] = None
             if tracking_status == TrackingStatus.EN_ROUTE_TO_PICKUP:
                 tracking_status = TrackingStatus.RIDER_ASSIGNED
                 parsed["tracking_status"] = tracking_status.value
@@ -148,6 +150,8 @@ def build_tracking_payload(
     eta_service: EtaService,
     freshness_seconds: int,
     now: datetime,
+    pending_stops: list[RouteStopPoint] | None = None,
+    dwell_minutes: float = 2.0,
 ) -> TrackingEventPayload:
     """Construct a customer-safe tracking payload with freshness-gated rider location and ETA."""
     now_utc = now.astimezone(timezone.utc)
@@ -180,17 +184,34 @@ def build_tracking_payload(
         else None
     )
 
-    eta = eta_service.estimate(
-        order_status=order.status,
-        delivery_lat=float(order.delivery_latitude),
-        delivery_lng=float(order.delivery_longitude),
-        restaurant_lat=restaurant_lat,
-        restaurant_lng=restaurant_lng,
-        rider_lat=rider_lat,
-        rider_lng=rider_lng,
-        rider_last_seen_epoch=rider_last_seen,
-        now_epoch=now_epoch,
-    )
+    stops_ahead: int | None = None
+    if pending_stops:
+        batched_eta = eta_service.estimate_batched(
+            order_status=order.status,
+            target_order_id=order.id,
+            pending_stops=pending_stops,
+            rider_lat=rider_lat,
+            rider_lng=rider_lng,
+            rider_last_seen_epoch=rider_last_seen,
+            now_epoch=now_epoch,
+            dwell_minutes=dwell_minutes,
+        )
+        eta_minutes = batched_eta.eta_minutes
+        stops_ahead = batched_eta.stops_ahead
+    else:
+        eta = eta_service.estimate(
+            order_status=order.status,
+            delivery_lat=float(order.delivery_latitude),
+            delivery_lng=float(order.delivery_longitude),
+            restaurant_lat=restaurant_lat,
+            restaurant_lng=restaurant_lng,
+            rider_lat=rider_lat,
+            rider_lng=rider_lng,
+            rider_last_seen_epoch=rider_last_seen,
+            now_epoch=now_epoch,
+        )
+        eta_minutes = eta.eta_minutes
+
     tracking_status = derive_tracking_status(
         order_status=order.status,
         has_assigned_rider=order.assigned_rider_id is not None,
@@ -202,8 +223,9 @@ def build_tracking_payload(
         tracking_status=tracking_status,
         rider_location=rider_coords,
         location_timestamp=location_timestamp,
-        eta_minutes=eta.eta_minutes,
-        eta_basis="haversine_straight_line" if eta.eta_minutes is not None else None,
+        eta_minutes=eta_minutes,
+        eta_basis="haversine_straight_line" if eta_minutes is not None else None,
+        stops_ahead=stops_ahead,
         event_timestamp=now_utc,
     )
 
@@ -235,6 +257,8 @@ class OrderTrackingPublisher:
         restaurant_profile: RestaurantProfile | None,
         rider_snapshot: StoredRiderLocation | None,
         now: datetime | None = None,
+        pending_stops: list[RouteStopPoint] | None = None,
+        dwell_minutes: float = 2.0,
     ) -> str | None:
         """Build and publish a customer-safe tracking event without failing callers on Redis errors."""
         if not self._tracking_repo.is_configured:
@@ -246,6 +270,8 @@ class OrderTrackingPublisher:
             eta_service=self._eta_service,
             freshness_seconds=self._freshness_seconds,
             now=now or datetime.now(tz=timezone.utc),
+            pending_stops=pending_stops,
+            dwell_minutes=dwell_minutes,
         )
         try:
             return await self._tracking_repo.append_and_notify(
@@ -323,8 +349,28 @@ class OrderTrackingService:
             restaurant_profile = await RestaurantRepository(
                 session
             ).get_active_profile_by_user_id(order.restaurant_id)
+            pending_stop_rows = (
+                await RouteRepository(session).get_pending_stops_for_order(order_id)
+                if order.status not in _TERMINAL_ORDER_STATUSES
+                else []
+            )
             assigned_rider_id = order.assigned_rider_id
             order_status = order.status
+
+        pending_stops = (
+            [
+                RouteStopPoint(
+                    order_id=stop.order_id,
+                    stop_type=stop.stop_type,
+                    sequence=stop.sequence,
+                    latitude=float(stop.latitude),
+                    longitude=float(stop.longitude),
+                )
+                for stop in pending_stop_rows
+            ]
+            if pending_stop_rows
+            else None
+        )
 
         rider_snapshot: StoredRiderLocation | None = None
         if (
@@ -348,6 +394,8 @@ class OrderTrackingService:
             eta_service=self._eta_service,
             freshness_seconds=self._settings.rider_location_freshness_seconds,
             now=datetime.now(tz=timezone.utc),
+            pending_stops=pending_stops,
+            dwell_minutes=self._settings.route_intermediate_dwell_minutes,
         )
 
     async def stream_order_events(

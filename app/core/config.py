@@ -78,6 +78,16 @@ class Settings(BaseSettings):
     surge_order_age_boost_per_min: float = Field(default=1.0, ge=0.0, le=10.0)
     surge_order_age_boost_cap: float = Field(default=5.0, ge=0.0, le=50.0)
 
+    # Route batching (disabled by default; hard-capped at 2 orders per route).
+    route_batching_enabled: bool = False
+    route_max_orders: int = Field(default=2, ge=1, le=2)
+    route_max_pickup_distance_km: float = Field(default=0.5, ge=0.0, le=50.0)
+    route_max_detour_km: float = Field(default=1.5, ge=0.0, le=50.0)
+    route_max_detour_minutes: float = Field(default=6.0, ge=0.0, le=60.0)
+    route_max_dropoff_separation_km: float = Field(default=2.5, ge=0.0, le=50.0)
+    route_max_picked_up_age_seconds: int = Field(default=600, ge=0, le=7200)
+    route_intermediate_dwell_minutes: float = Field(default=2.0, ge=0.0, le=30.0)
+
     eta_avg_speed_kmh: float = Field(default=25.0, gt=0.0, le=200.0)
     eta_prep_buffer_minutes: float = Field(default=0.0, ge=0.0, le=120.0)
     tracking_heartbeat_seconds: float = Field(default=15.0, gt=0.05, le=120.0)

@@ -14,14 +14,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.errors import AppError, BadRequestError, ConflictError, NotFoundError
 from app.models.dispatch import DispatchJobStatus
 from app.models.order import Order, OrderStatus, PaymentStatus
+from app.models.route import StopStatus, StopType
 from app.models.user import User, UserRole
 from app.repositories.dispatch_queue import DispatchQueue
 from app.repositories.dispatch_repository import DispatchRepository, OfferRepository
 from app.repositories.order_repository import OrderRepository
 from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
+from app.repositories.route_repository import RouteRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.order import CreateOrderRequest, UpdateOrderStatusRequest
+from app.schemas.tracking import TrackingEventName
+from app.services.eta_service import RouteStopPoint
 from app.services.order_state_machine import (
     assert_can_view_order,
     validate_order_transition,
@@ -94,6 +98,8 @@ class OrderService:
         restaurants: RestaurantRepository | None = None,
         locations: RiderLocationRepository | None = None,
         tracking_publisher: OrderTrackingPublisher | None = None,
+        routes: RouteRepository | None = None,
+        route_intermediate_dwell_minutes: float = 2.0,
     ) -> None:
         self._session = session
         self._orders = orders
@@ -105,6 +111,8 @@ class OrderService:
         self._restaurants = restaurants
         self._locations = locations
         self._tracking_publisher = tracking_publisher
+        self._routes = routes
+        self._route_intermediate_dwell_minutes = route_intermediate_dwell_minutes
 
     async def create_order(
         self,
@@ -248,6 +256,8 @@ class OrderService:
             order.cancellation_reason = payload.reason
 
         created_job_id: UUID | None = None
+        surviving_order_ids: list[UUID] = []
+        route_pending_stops: list[RouteStopPoint] | None = None
         if (
             payload.status == OrderStatus.READY
             and order.payment_status == PaymentStatus.PAID
@@ -269,33 +279,86 @@ class OrderService:
             OrderStatus.CANCELLED,
             OrderStatus.PICKED_UP,
             OrderStatus.DELIVERED,
-        } and self._dispatch_jobs is not None:
-            job = await self._dispatch_jobs.get_by_order_id_for_update(captured_order_id)
-            cancellable_job_statuses = (
-                {
-                    DispatchJobStatus.PENDING,
-                    DispatchJobStatus.AWAITING_OFFER,
-                    DispatchJobStatus.MISSING_RESTAURANT_LOCATION,
-                }
-                if payload.status == OrderStatus.CANCELLED
-                else {
-                    DispatchJobStatus.PENDING,
-                    DispatchJobStatus.AWAITING_OFFER,
-                }
-            )
-            if job is not None and job.status in cancellable_job_statuses:
-                db_now = await self._dispatch_jobs.db_now()
-                if self._offers is not None:
-                    await self._offers.cancel_pending_offers_for_order(
-                        order_id=captured_order_id,
-                        now=db_now,
-                    )
-                job.status = (
-                    DispatchJobStatus.ASSIGNED
-                    if order.assigned_rider_id is not None and payload.status != OrderStatus.CANCELLED
-                    else DispatchJobStatus.CANCELLED
+        }:
+            db_now = None
+            if self._dispatch_jobs is not None:
+                job = await self._dispatch_jobs.get_by_order_id_for_update(captured_order_id)
+                cancellable_job_statuses = (
+                    {
+                        DispatchJobStatus.PENDING,
+                        DispatchJobStatus.AWAITING_OFFER,
+                        DispatchJobStatus.MISSING_RESTAURANT_LOCATION,
+                    }
+                    if payload.status == OrderStatus.CANCELLED
+                    else {
+                        DispatchJobStatus.PENDING,
+                        DispatchJobStatus.AWAITING_OFFER,
+                    }
                 )
-                job.last_error = f"ORDER_{payload.status.value}"
+                if job is not None and job.status in cancellable_job_statuses:
+                    db_now = await self._dispatch_jobs.db_now()
+                    if self._offers is not None:
+                        await self._offers.cancel_pending_offers_for_order(
+                            order_id=captured_order_id,
+                            now=db_now,
+                        )
+                    job.status = (
+                        DispatchJobStatus.ASSIGNED
+                        if order.assigned_rider_id is not None and payload.status != OrderStatus.CANCELLED
+                        else DispatchJobStatus.CANCELLED
+                    )
+                    job.last_error = f"ORDER_{payload.status.value}"
+
+            # Lock delivery_routes strictly after orders and dispatch_jobs.
+            if self._routes is not None:
+                route_bundle = await self._routes.get_active_route_for_order_for_update(
+                    captured_order_id
+                )
+                if route_bundle is not None:
+                    route, stops = route_bundle
+                    if db_now is None:
+                        from datetime import datetime, timezone
+
+                        db_now = (
+                            await self._dispatch_jobs.db_now()
+                            if self._dispatch_jobs is not None
+                            else datetime.now(tz=timezone.utc)
+                        )
+                    if payload.status == OrderStatus.PICKED_UP:
+                        _route, surviving_order_ids = await self._routes.mark_stop_completed(
+                            route=route,
+                            stops=stops,
+                            order_id=captured_order_id,
+                            stop_type=StopType.PICKUP,
+                            now=db_now,
+                        )
+                    elif payload.status == OrderStatus.DELIVERED:
+                        _route, surviving_order_ids = await self._routes.mark_stop_completed(
+                            route=route,
+                            stops=stops,
+                            order_id=captured_order_id,
+                            stop_type=StopType.DROPOFF,
+                            now=db_now,
+                        )
+                    else:
+                        _route, surviving_order_ids = await self._routes.cancel_order_stops(
+                            route=route,
+                            stops=stops,
+                            order_id=captured_order_id,
+                            now=db_now,
+                        )
+                    remaining = [
+                        RouteStopPoint(
+                            order_id=s.order_id,
+                            stop_type=s.stop_type,
+                            sequence=s.sequence,
+                            latitude=float(s.latitude),
+                            longitude=float(s.longitude),
+                        )
+                        for s in sorted(stops, key=lambda item: item.sequence)
+                        if s.status == StopStatus.PENDING
+                    ]
+                    route_pending_stops = remaining or None
 
         updated = await self._orders.flush_and_refresh(order)
         await self._session.commit()
@@ -370,7 +433,47 @@ class OrderService:
                     event_name=event_name_for_order_status(updated.status),
                     restaurant_profile=restaurant_profile,
                     rider_snapshot=rider_snapshot,
+                    pending_stops=(
+                        route_pending_stops
+                        if updated.status not in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}
+                        else None
+                    ),
+                    dwell_minutes=self._route_intermediate_dwell_minutes,
                 )
+                # Recalculate and push updated ETAs for surviving sibling orders on a batched route.
+                if surviving_order_ids and route_pending_stops:
+                    siblings = await self._orders.list_by_ids(surviving_order_ids)
+                    sib_profiles = (
+                        await self._restaurants.get_profiles_by_user_ids(
+                            list({s.restaurant_id for s in siblings})
+                        )
+                        if self._restaurants is not None
+                        else {}
+                    )
+                    for sibling in siblings:
+                        if sibling.status in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
+                            continue
+                        sib_rider_snapshot = rider_snapshot
+                        if (
+                            sib_rider_snapshot is None
+                            and sibling.assigned_rider_id is not None
+                            and self._locations is not None
+                            and self._locations.is_configured
+                        ):
+                            try:
+                                sib_rider_snapshot = await self._locations.get_location_snapshot(
+                                    sibling.assigned_rider_id
+                                )
+                            except (RedisError, OSError, TimeoutError):
+                                sib_rider_snapshot = None
+                        await self._tracking_publisher.publish_order_event(
+                            order=sibling,
+                            event_name=TrackingEventName.RIDER_LOCATION_UPDATED,
+                            restaurant_profile=sib_profiles.get(sibling.restaurant_id),
+                            rider_snapshot=sib_rider_snapshot,
+                            pending_stops=route_pending_stops,
+                            dwell_minutes=self._route_intermediate_dwell_minutes,
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "order_tracking_publish_failed order_id=%s error_type=%s",

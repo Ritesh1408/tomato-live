@@ -24,6 +24,7 @@ from app.models.order import Order
 from app.models.payment_webhook_event import PaymentWebhookEvent
 from app.models.restaurant_profile import RestaurantProfile
 from app.models.rider_profile import RiderProfile
+from app.models.route import DeliveryRoute, RouteStop
 from app.models.user import User, UserRole
 from app.services.tracking_hub import OrderTrackingHub
 
@@ -157,6 +158,9 @@ async def db_engine(
 
             if order_ids:
                 await session.execute(
+                    delete(RouteStop).where(RouteStop.order_id.in_(order_ids))
+                )
+                await session.execute(
                     delete(RiderOffer).where(RiderOffer.order_id.in_(order_ids))
                 )
                 await session.execute(
@@ -179,6 +183,9 @@ async def db_engine(
                 )
 
             if user_ids:
+                await session.execute(
+                    delete(DeliveryRoute).where(DeliveryRoute.rider_id.in_(user_ids))
+                )
                 await session.execute(delete(User).where(User.id.in_(user_ids)))
             await session.commit()
         await engine.dispose()

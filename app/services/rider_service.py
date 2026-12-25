@@ -16,12 +16,14 @@ from app.repositories.rider_location_repository import (
     StoredRiderLocation,
 )
 from app.repositories.rider_repository import RiderRepository
+from app.repositories.route_repository import RouteRepository
 from app.schemas.rider import (
     RiderAvailabilityStatus,
     RiderLocationResponse,
     UpdateRiderLocationRequest,
 )
 from app.schemas.tracking import TrackingEventName
+from app.services.eta_service import RouteStopPoint
 from app.services.tracking_service import OrderTrackingPublisher
 
 logger = logging.getLogger(__name__)
@@ -60,6 +62,7 @@ class RiderService:
         orders: OrderRepository | None = None,
         restaurants: RestaurantRepository | None = None,
         tracking_publisher: OrderTrackingPublisher | None = None,
+        routes: RouteRepository | None = None,
     ) -> None:
         self._riders = riders
         self._locations = locations
@@ -67,6 +70,7 @@ class RiderService:
         self._orders = orders
         self._restaurants = restaurants
         self._tracking_publisher = tracking_publisher
+        self._routes = routes
 
     async def update_location(
         self,
@@ -186,6 +190,25 @@ class RiderService:
             if self._restaurants is not None:
                 restaurant_ids = list({order.restaurant_id for order in active_orders})
                 profiles = await self._restaurants.get_profiles_by_user_ids(restaurant_ids)
+            pending_stop_rows = (
+                await self._routes.get_pending_stops_for_rider(rider_id)
+                if self._routes is not None
+                else []
+            )
+            pending_stops = (
+                [
+                    RouteStopPoint(
+                        order_id=stop.order_id,
+                        stop_type=stop.stop_type,
+                        sequence=stop.sequence,
+                        latitude=float(stop.latitude),
+                        longitude=float(stop.longitude),
+                    )
+                    for stop in pending_stop_rows
+                ]
+                if pending_stop_rows
+                else None
+            )
             rider_snapshot = StoredRiderLocation(
                 rider_id=rider_id,
                 lat=payload.lat,
@@ -203,6 +226,8 @@ class RiderService:
                     restaurant_profile=profiles.get(order.restaurant_id),
                     rider_snapshot=rider_snapshot,
                     now=recorded_at,
+                    pending_stops=pending_stops,
+                    dwell_minutes=self._settings.route_intermediate_dwell_minutes,
                 )
         except Exception as exc:  # noqa: BLE001
             # Tracking fan-out must never fail or block rider GPS ingestion.
