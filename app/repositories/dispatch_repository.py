@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dispatch import DispatchJob, DispatchJobStatus, OfferStatus, RiderOffer
 from app.models.order import Order, OrderStatus, PaymentStatus
+from app.models.restaurant_profile import RestaurantProfile
 
 
 class DispatchRepository:
@@ -83,6 +84,70 @@ class DispatchRepository:
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def list_unpublished_ready_jobs_with_coords(
+        self,
+        *,
+        now: datetime,
+        limit: int = 20,
+    ) -> list[tuple[DispatchJob, float | None, float | None]]:
+        """Lock due unpublished PENDING outbox rows and return restaurant pickup coords."""
+        stmt = (
+            select(
+                DispatchJob,
+                RestaurantProfile.pickup_latitude,
+                RestaurantProfile.pickup_longitude,
+            )
+            .join(Order, Order.id == DispatchJob.order_id)
+            .outerjoin(RestaurantProfile, RestaurantProfile.user_id == Order.restaurant_id)
+            .where(
+                DispatchJob.status == DispatchJobStatus.PENDING,
+                DispatchJob.published_at.is_(None),
+                DispatchJob.next_run_at <= now,
+            )
+            .order_by(DispatchJob.next_run_at.asc())
+            .limit(limit)
+            .with_for_update(of=DispatchJob, skip_locked=True)
+        )
+        result = await self._session.execute(stmt)
+        return [
+            (
+                job,
+                float(lat) if lat is not None else None,
+                float(lng) if lng is not None else None,
+            )
+            for job, lat, lng in result.all()
+        ]
+
+    async def count_ready_unassigned_by_restaurant_coords(
+        self,
+    ) -> list[tuple[float, float, int]]:
+        """Aggregate paid READY unassigned orders grouped by restaurant pickup coordinates."""
+        stmt = (
+            select(
+                RestaurantProfile.pickup_latitude,
+                RestaurantProfile.pickup_longitude,
+                func.count(Order.id),
+            )
+            .join(RestaurantProfile, RestaurantProfile.user_id == Order.restaurant_id)
+            .where(
+                Order.status == OrderStatus.READY,
+                Order.payment_status == PaymentStatus.PAID,
+                Order.assigned_rider_id.is_(None),
+                RestaurantProfile.pickup_latitude.is_not(None),
+                RestaurantProfile.pickup_longitude.is_not(None),
+            )
+            .group_by(
+                RestaurantProfile.pickup_latitude,
+                RestaurantProfile.pickup_longitude,
+            )
+        )
+        result = await self._session.execute(stmt)
+        return [
+            (float(lat), float(lng), int(count))
+            for lat, lng, count in result.all()
+            if lat is not None and lng is not None
+        ]
 
     async def list_missing_location_eligible_order_ids(
         self,

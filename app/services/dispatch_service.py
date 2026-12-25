@@ -22,6 +22,14 @@ from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
 from app.schemas.dispatch import AcceptOfferResponse, RiderOfferResponse
 from app.schemas.tracking import TrackingEventName
+from app.services.surge_service import (
+    SurgeDecision,
+    SurgeLevel,
+    SurgeService,
+    compute_fair_distance_km,
+    compute_order_dispatch_priority,
+    grid_cell_id,
+)
 from app.services.tracking_service import OrderTrackingPublisher
 
 logger = logging.getLogger(__name__)
@@ -59,6 +67,7 @@ class DispatchService:
         queue: DispatchQueue | None,
         settings: Settings,
         tracking_publisher: OrderTrackingPublisher | None = None,
+        surge_service: SurgeService | None = None,
     ) -> None:
         self._session = session
         self._orders = orders
@@ -70,6 +79,7 @@ class DispatchService:
         self._queue = queue
         self._settings = settings
         self._tracking_publisher = tracking_publisher
+        self._surge = surge_service
 
     async def process_dispatch_job(self, *, order_id: UUID) -> DispatchOutcome:
         """Process one dispatch cycle for `order_id` idempotently under row locks."""
@@ -180,18 +190,41 @@ class DispatchService:
                 reason="REDIS_UNCONFIGURED",
             )
 
+        if self._surge is not None:
+            surge_decision = await self._surge.resolve_decision(
+                lat=origin_lat,
+                lng=origin_lng,
+                now_epoch=db_now.timestamp(),
+            )
+        else:
+            surge_decision = SurgeDecision(
+                cell_id="-",
+                level=SurgeLevel.NORMAL,
+                demand=None,
+                supply=None,
+                ratio=None,
+                multiplier=1.0,
+                effective_radius_km=self._settings.dispatch_radius_km,
+                ranking_mode="baseline",
+                fallback_reason="flag_disabled",
+            )
+
         offered_rider_ids = await self._offers.list_offered_rider_ids_for_order(order_id)
         selected = None
-        selected_rank: tuple[int, float, str] | None = None
+        selected_rank: tuple[int, float, float, str] | None = None
         fallback_selected = None
-        fallback_rank: tuple[int, float, str] | None = None
+        fallback_rank: tuple[int, float, float, str] | None = None
+        candidate_count = 0
+        use_surge_ranking = (
+            surge_decision.ranking_mode == "surge_fair" and self._surge is not None
+        )
 
         # Expand Redis 5.0 GEORADIUS rings to avoid hiding eligible riders behind closer ineligible ones.
         try:
             async for batch in self._locations.iter_nearby_fresh_rider_batches(
                 lat=origin_lat,
                 lng=origin_lng,
-                radius_km=self._settings.dispatch_radius_km,
+                radius_km=surge_decision.effective_radius_km,
                 now_epoch=db_now.timestamp(),
                 freshness_seconds=self._settings.rider_location_freshness_seconds,
             ):
@@ -212,6 +245,11 @@ class DispatchService:
                     profile_ids,
                     now=db_now,
                 )
+                last_offered_epochs = (
+                    await self._surge.get_last_offered_epochs(profile_ids)
+                    if use_surge_ranking and self._surge is not None
+                    else {}
+                )
 
                 for candidate in batch:
                     if candidate.rider_id in offered_rider_ids:
@@ -222,8 +260,25 @@ class DispatchService:
                     active_count = active_counts.get(candidate.rider_id, 0)
                     if active_count >= profile.capacity:
                         continue
+                    candidate_count += 1
                     total_load = active_count + pending_counts.get(candidate.rider_id, 0)
-                    rank = (total_load, candidate.distance_km, str(candidate.rider_id))
+                    fair_distance = (
+                        compute_fair_distance_km(
+                            distance_km=candidate.distance_km,
+                            last_offered_epoch=last_offered_epochs.get(candidate.rider_id),
+                            now_epoch=db_now.timestamp(),
+                            bonus_km_per_min=self._settings.surge_idle_bonus_km_per_min,
+                            bonus_cap_km=self._settings.surge_idle_bonus_cap_km,
+                        )
+                        if use_surge_ranking
+                        else candidate.distance_km
+                    )
+                    rank = (
+                        total_load,
+                        fair_distance,
+                        candidate.distance_km,
+                        str(candidate.rider_id),
+                    )
                     if total_load < profile.capacity:
                         if selected_rank is None or rank < selected_rank:
                             selected = candidate
@@ -235,9 +290,14 @@ class DispatchService:
                     break
         except (RedisError, OSError, TimeoutError) as exc:
             logger.warning(
-                "dispatch_geo_query_failed order_id=%s error_type=%s",
+                "dispatch_geo_query_failed order_id=%s error_type=%s surge_level=%s "
+                "effective_radius_km=%s fallback_reason=%s ranking_mode=%s",
                 order_id,
                 type(exc).__name__,
+                surge_decision.level.value,
+                surge_decision.effective_radius_km,
+                surge_decision.fallback_reason,
+                surge_decision.ranking_mode,
             )
             return await self._schedule_retry_or_fail(
                 job=job,
@@ -249,6 +309,18 @@ class DispatchService:
             selected = fallback_selected
 
         if selected is None:
+            logger.info(
+                "dispatch_no_eligible_riders order_id=%s surge_level=%s demand=%s supply=%s "
+                "effective_radius_km=%s candidate_count=%s fallback_reason=%s ranking_mode=%s",
+                order_id,
+                surge_decision.level.value,
+                surge_decision.demand,
+                surge_decision.supply,
+                surge_decision.effective_radius_km,
+                candidate_count,
+                surge_decision.fallback_reason,
+                surge_decision.ranking_mode,
+            )
             return await self._schedule_retry_or_fail(
                 job=job,
                 db_now=db_now,
@@ -274,12 +346,28 @@ class DispatchService:
         selected_distance = offer.distance_km
         await self._session.commit()
 
+        # Update fairness timestamp only after offer commits; Redis failure never fails offer persistence.
+        if self._surge is not None and self._surge.is_enabled:
+            await self._surge.record_rider_offered(
+                rider_id=selected_rider_id,
+                offered_at=db_now,
+            )
+
         logger.info(
-            "rider_offer_created offer_id=%s order_id=%s rider_id=%s distance_km=%s",
+            "rider_offer_created offer_id=%s order_id=%s rider_id=%s distance_km=%s "
+            "surge_level=%s demand=%s supply=%s effective_radius_km=%s "
+            "candidate_count=%s fallback_reason=%s ranking_mode=%s",
             offer_id,
             order_id,
             selected_rider_id,
             selected_distance,
+            surge_decision.level.value,
+            surge_decision.demand,
+            surge_decision.supply,
+            surge_decision.effective_radius_km,
+            candidate_count,
+            surge_decision.fallback_reason,
+            surge_decision.ranking_mode,
         )
         return DispatchOutcome(
             result="offer_created",
@@ -331,21 +419,69 @@ class DispatchService:
             return 0
         await self._queue.ensure_group()
         db_now = await self._dispatch_jobs.db_now()
-        jobs = await self._dispatch_jobs.list_unpublished_ready_jobs(now=db_now, limit=limit)
-        if not jobs:
-            await self._session.commit()
-            return 0
+        if self._surge is not None and self._surge.is_enabled:
+            job_rows = await self._dispatch_jobs.list_unpublished_ready_jobs_with_coords(
+                now=db_now,
+                limit=limit,
+            )
+            if not job_rows:
+                await self._session.commit()
+                return 0
+            cell_ids = {
+                grid_cell_id(lat, lng, self._settings.surge_cell_size_deg)
+                for _job, lat, lng in job_rows
+                if lat is not None and lng is not None
+            }
+            cell_levels = await self._surge.get_cell_levels(
+                cell_ids,
+                now_epoch=db_now.timestamp(),
+            )
+            now_epoch = db_now.timestamp()
+            scored_jobs: list[tuple[float, object]] = []
+            for job, lat, lng in job_rows:
+                cell_level = (
+                    cell_levels.get(
+                        grid_cell_id(lat, lng, self._settings.surge_cell_size_deg),
+                        SurgeLevel.NORMAL,
+                    )
+                    if lat is not None and lng is not None
+                    else SurgeLevel.NORMAL
+                )
+                wait_seconds = max(0.0, now_epoch - job.created_at.timestamp())
+                priority = compute_order_dispatch_priority(
+                    wait_seconds=wait_seconds,
+                    surge_level=cell_level,
+                    age_boost_per_min=self._settings.surge_order_age_boost_per_min,
+                    age_boost_cap=self._settings.surge_order_age_boost_cap,
+                )
+                scored_jobs.append((priority, job))
+            scored_jobs.sort(
+                key=lambda item: (
+                    -item[0],
+                    item[1].created_at,  # type: ignore[attr-defined]
+                    str(item[1].order_id),  # type: ignore[attr-defined]
+                )
+            )
+            jobs = [item[1] for item in scored_jobs]
+        else:
+            jobs = await self._dispatch_jobs.list_unpublished_ready_jobs(now=db_now, limit=limit)
+            if not jobs:
+                await self._session.commit()
+                return 0
 
         published = 0
         for job in jobs:
             try:
-                await self._queue.publish(dispatch_job_id=job.id, order_id=job.order_id)
-                job.published_at = db_now
+                await self._queue.publish(
+                    dispatch_job_id=job.id,  # type: ignore[attr-defined]
+                    order_id=job.order_id,  # type: ignore[attr-defined]
+                )
+                job.published_at = db_now  # type: ignore[attr-defined]
                 published += 1
             except (RedisError, OSError, TimeoutError) as exc:
                 logger.warning(
                     "dispatch_outbox_publish_failed job_id=%s error_type=%s",
-                    job.id,
+                    job.id,  # type: ignore[attr-defined]
                     type(exc).__name__,
                 )
                 break

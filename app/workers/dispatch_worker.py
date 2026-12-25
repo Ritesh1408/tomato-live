@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import signal
+import time
 from uuid import uuid4
 
 from redis.asyncio import Redis
@@ -25,6 +26,7 @@ from app.repositories.restaurant_repository import RestaurantRepository
 from app.repositories.rider_location_repository import RiderLocationRepository
 from app.repositories.rider_repository import RiderRepository
 from app.services.dispatch_service import DispatchService
+from app.services.surge_service import SurgeService
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,8 @@ class DispatchWorker:
             redis_client,
             key_prefix=settings.redis_key_prefix,
         )
+        self._surge = SurgeService(redis_client=redis_client, settings=settings)
+        self._next_surge_refresh_monotonic = 0.0
 
     def _build_service(self, session: AsyncSession) -> DispatchService:
         return DispatchService(
@@ -65,11 +69,32 @@ class DispatchWorker:
             offers=OfferRepository(session),
             queue=self._queue,
             settings=self._settings,
+            surge_service=self._surge,
         )
+
+    async def refresh_surge_once(self) -> int:
+        """Compute and write spatial surge snapshots using one short-lived DB session."""
+        if not self._surge.is_enabled:
+            return 0
+        async with self._session_factory() as session:
+            count = await self._surge.refresh_snapshots(
+                dispatch_jobs=DispatchRepository(session),
+                orders=OrderRepository(session),
+                riders=RiderRepository(session),
+                locations=self._locations,
+            )
+            await session.commit()
+            return count
 
     async def run_once(self, *, block_ms: int = 100) -> dict[str, int]:
         """Execute one sweep -> relay -> reclaim -> consume cycle (useful for tests/CLI)."""
         await self._queue.ensure_group()
+
+        if self._surge.is_enabled and time.monotonic() >= self._next_surge_refresh_monotonic:
+            await self.refresh_surge_once()
+            self._next_surge_refresh_monotonic = (
+                time.monotonic() + self._settings.surge_refresh_interval_seconds
+            )
 
         async with self._session_factory() as session:
             expired = await self._build_service(session).sweep_expired_offers()

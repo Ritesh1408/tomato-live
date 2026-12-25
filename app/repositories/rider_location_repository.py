@@ -382,3 +382,49 @@ class RiderLocationRepository:
             candidates.extend(batch)
         candidates.sort(key=lambda item: (item.distance_km, str(item.rider_id)))
         return candidates
+
+    async def list_fresh_rider_coordinates(
+        self,
+        *,
+        now_epoch: float,
+        freshness_seconds: int = 60,
+        max_riders: int = DEFAULT_DISPATCH_MAX_TOTAL_CANDIDATES,
+    ) -> list[tuple[UUID, float, float]]:
+        """List fresh rider `(rider_id, lat, lng)` tuples via ZRANGEBYSCORE + one pipeline."""
+        if self._redis is None:
+            raise RuntimeError("Redis client is not configured.")
+        min_score = now_epoch - float(freshness_seconds)
+        max_score = now_epoch + 5.0
+        members = await self._redis.zrangebyscore(
+            self.last_seen_key,
+            min=min_score,
+            max=max_score,
+            start=0,
+            num=max(1, max_riders),
+        )
+        if not members:
+            return []
+
+        rider_ids: list[UUID] = []
+        for raw_member in members:
+            try:
+                rider_ids.append(UUID(str(raw_member)))
+            except (TypeError, ValueError):
+                continue
+        if not rider_ids:
+            return []
+
+        async with self._redis.pipeline(transaction=False) as pipe:
+            for rider_id in rider_ids:
+                pipe.hgetall(self.meta_key(rider_id))
+            metas = await pipe.execute()
+
+        coords: list[tuple[UUID, float, float]] = []
+        for rider_id, meta in zip(rider_ids, metas, strict=True):
+            if not meta or "lat" not in meta or "lng" not in meta:
+                continue
+            try:
+                coords.append((rider_id, float(meta["lat"]), float(meta["lng"])))
+            except (TypeError, ValueError):
+                continue
+        return coords

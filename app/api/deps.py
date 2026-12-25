@@ -49,6 +49,7 @@ from app.services.restaurant_service import RestaurantService
 from app.services.rider_service import RiderService
 from app.services.support_service import SupportService
 from app.services.support_tools import SupportToolExecutor
+from app.services.surge_service import SurgeService
 from app.services.tracking_hub import OrderTrackingHub
 from app.services.tracking_service import OrderTrackingPublisher, OrderTrackingService
 
@@ -353,6 +354,17 @@ def get_restaurant_service(
     )
 
 
+def get_surge_service(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> SurgeService:
+    """Provide a SurgeService bound to the shared app Redis client."""
+    return SurgeService(
+        redis_client=request.app.state.redis_client,
+        settings=settings,
+    )
+
+
 def get_dispatch_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     orders: Annotated[OrderRepository, Depends(get_order_repository)],
@@ -363,6 +375,7 @@ def get_dispatch_service(
     offers: Annotated[OfferRepository, Depends(get_offer_repository)],
     queue: Annotated[DispatchQueue, Depends(get_dispatch_queue)],
     tracking_publisher: Annotated[OrderTrackingPublisher, Depends(get_tracking_publisher)],
+    surge_service: Annotated[SurgeService, Depends(get_surge_service)],
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> DispatchService:
     """Provide a request-scoped DispatchService."""
@@ -377,6 +390,7 @@ def get_dispatch_service(
         queue=queue,
         settings=settings,
         tracking_publisher=tracking_publisher,
+        surge_service=surge_service,
     )
 
 

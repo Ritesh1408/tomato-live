@@ -63,6 +63,21 @@ class Settings(BaseSettings):
     dispatch_stream_maxlen: int = Field(default=50_000, ge=100, le=1_000_000)
     dispatch_worker_enabled: bool = False
 
+    # Surge-aware dispatch (disabled by default; Redis snapshots fall back to baseline).
+    surge_dispatch_enabled: bool = False
+    surge_cell_size_deg: float = Field(default=0.02, gt=0.0, le=1.0)
+    surge_snapshot_ttl_seconds: int = Field(default=30, ge=5, le=300)
+    surge_refresh_interval_seconds: float = Field(default=10.0, gt=0.1, le=120.0)
+    surge_elevated_ratio_threshold: float = Field(default=1.0, gt=0.0, le=100.0)
+    surge_high_ratio_threshold: float = Field(default=2.0, gt=0.0, le=100.0)
+    surge_elevated_multiplier: float = Field(default=1.25, ge=1.0, le=5.0)
+    surge_high_multiplier: float = Field(default=1.5, ge=1.0, le=5.0)
+    surge_max_radius_km: float = Field(default=10.0, gt=0.0, le=100.0)
+    surge_idle_bonus_km_per_min: float = Field(default=0.05, ge=0.0, le=5.0)
+    surge_idle_bonus_cap_km: float = Field(default=0.75, ge=0.0, le=10.0)
+    surge_order_age_boost_per_min: float = Field(default=1.0, ge=0.0, le=10.0)
+    surge_order_age_boost_cap: float = Field(default=5.0, ge=0.0, le=50.0)
+
     eta_avg_speed_kmh: float = Field(default=25.0, gt=0.0, le=200.0)
     eta_prep_buffer_minutes: float = Field(default=0.0, ge=0.0, le=120.0)
     tracking_heartbeat_seconds: float = Field(default=15.0, gt=0.05, le=120.0)
@@ -278,6 +293,19 @@ class Settings(BaseSettings):
         if not cleaned.startswith(("https://", "http://")):
             raise ValueError("SUPPORT_LLM_BASE_URL must use 'https://' or 'http://'.")
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_surge_thresholds(self) -> "Settings":
+        """Ensure HIGH surge thresholds and multipliers are never below ELEVATED."""
+        if self.surge_high_ratio_threshold < self.surge_elevated_ratio_threshold:
+            raise ValueError(
+                "SURGE_HIGH_RATIO_THRESHOLD must be >= SURGE_ELEVATED_RATIO_THRESHOLD."
+            )
+        if self.surge_high_multiplier < self.surge_elevated_multiplier:
+            raise ValueError(
+                "SURGE_HIGH_MULTIPLIER must be >= SURGE_ELEVATED_MULTIPLIER."
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_required_services(self) -> "Settings":
