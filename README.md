@@ -2,7 +2,7 @@
 
 Backend-only food delivery dispatch, live tracking, payment webhook, and AI customer support system built for the Tomato Live Round 2 engineering evaluation. Designed for **50,000 orders/day** in a single city with strong PostgreSQL concurrency guarantees, Redis GEO/Streams/Pub-Sub performance, and zero Docker dependencies.
 
-> **Project Status:** Phases 1–8 and Phase 9.1 hardening are complete and verified (`120` pytest tests passing; `300/300` orders assigned & delivered in `38.65s` with `0` duplicates and max rider load `2`). No live hosted deployment URL exists yet — see [Deployment Guide](docs/deployment.md).
+> **Project Status:** Phases 1–8, Phase 9.1 hardening, and Phases 10A–10C (distributed rate limiting, surge-aware dispatch, and route batching) are committed at `e54a0d4`. Latest recorded pre-commit verification on the identical working tree immediately before `e54a0d4`: **`139` pytest tests passing** (`0` failed, `0` skipped); `300/300` orders delivered with batching off (`31.75s` dispatch) and on (`39.17s` dispatch, `64` batched routes), plus `20/20` orders across `10` batched routes in the dedicated batching workload. No live hosted deployment URL exists yet — see [Deployment Guide](docs/deployment.md).
 
 ---
 
@@ -16,7 +16,15 @@ Backend-only food delivery dispatch, live tracking, payment webhook, and AI cust
 | **M4 — Dispatch & Concurrency** | Durable PostgreSQL transactional outbox + Redis 5.0+ Streams consumer group (`XPENDING`/`XCLAIM` crash recovery, bounded `MAXLEN ~`); escalating `GEORADIUS` from restaurant pickup coordinates; load-aware candidate ranking; `30s` offer expiry; global lock order; partial unique DB indexes |
 | **M5 — Live Tracking & ETA** | Multiplexed SSE (`GET /api/orders/{id}/track`, 1 shared Pub/Sub listener per process); `Last-Event-ID` Stream replay; pre-subscribe race protection; stale-location invalidation; `15s` heartbeats; straight-line Haversine ETA |
 | **M6 — Payment Webhooks** | Exact raw-body HMAC-SHA256 (`X-Signature: t=<unix>,v1=<hex>`) verified before DB access; `hmac.compare_digest`; `±300s` tolerance; `64 KiB` body cap; `Decimal` JSON parsing; durable PostgreSQL idempotency |
-| **M7 — AI Customer Support** | `POST /api/support/ask` (alias `/api/support/chat`); 6 strictly read-only, ownership-checked tools; batched restaurant lookup; deterministic 8-state `DelayClassifier`; provider-independent LLM client with explicit mock fallback (`is_mock: true`); prompt-injection & output sanitization |
+| **M7 — AI Customer Support** | `POST /api/support/ask` (alias `/api/support/chat`); 6 strictly read-only, ownership-checked tools; batched restaurant lookup; deterministic 8-state `DelayClassifier`; provider-independent LLM client with explicit mock fallback (`is_mock: true`); prompt-injection & output sanitization *(external OpenAI-compatible client verified via `httpx.MockTransport`, not a live API key)* |
+
+### Bonus Features (Phases 10A–10C)
+
+| Phase | Feature | Default Flag | Summary |
+| --- | --- | --- | --- |
+| **10A** | **Distributed Rate Limiting** | `RATE_LIMIT_ENABLED=true` | Atomic Redis 5.0+ Lua token bucket (`redis.replicate_commands()`, server `TIME`, `EVALSHA`/`NOSCRIPT`, `PEXPIRE`); SHA-256-hashed subjects; `429 RATE_LIMITED` with `X-RateLimit-*` and `Retry-After` headers; `RATE_LIMIT_FAIL_MODE=open` default; spoof-resistant proxy handling via `RATE_LIMIT_TRUSTED_PROXY_COUNT=0` |
+| **10B** | **Surge-Aware Assignment** | `SURGE_DISPATCH_ENABLED=false` | Spatial `0.02°` grid demand/supply snapshots (`30s` TTL, `10s` refresh); `NORMAL`/`ELEVATED`/`HIGH` radius expansion capped at `10.0 km`; rider idle-time fairness bonus (capped at `0.75 km`); waiting-order age boost (capped at `5.0`); safe baseline fallback on missing/stale/malformed/unavailable Redis |
+| **10C** | **Route Batching** | `ROUTE_BATCHING_ENABLED=false` | Persistent `delivery_routes` and `route_stops` (max `2` orders per route, `uq_route_stops_active_order_stop_type` partial unique index); pickup-before-dropoff sequencing; combined ETA (`stops_ahead` optional field); partial-cancel capacity release preserving historical stops; sibling tracking privacy |
 
 ---
 
@@ -36,11 +44,11 @@ Backend-only food delivery dispatch, live tracking, payment webhook, and AI cust
 ![Tomato Live Backend Architecture](docs/architecture.svg)
 
 Detailed documentation:
-- [docs/architecture.md](docs/architecture.md) — layers, request flows, Redis keyspace
-- [docs/dispatch.md](docs/dispatch.md) — outbox, worker recovery, lock ordering, 30s expiry, workload benchmark
-- [docs/database.md](docs/database.md) — schema, constraints, partial/composite indexes, migration chain
-- [docs/api.md](docs/api.md) — OpenAPI-verified endpoint contracts and schemas
-- [docs/deployment.md](docs/deployment.md) — non-Docker hosting guide, env vars, smoke checks
+- [docs/architecture.md](docs/architecture.md) — layers, request flows, rate limiter, surge snapshots, persistent routes, Redis keyspace *(note: `docs/architecture.svg` shows the core Phase 9.1 pipeline)*
+- [docs/dispatch.md](docs/dispatch.md) — outbox, worker recovery, lock ordering, surge-aware assignment, route batching, workload benchmarks
+- [docs/database.md](docs/database.md) — schema, constraints, partial/composite indexes, migration chain through `9c35d54a4a41`
+- [docs/api.md](docs/api.md) — OpenAPI-verified endpoint contracts, rate-limit policies, `429` headers, and schemas
+- [docs/deployment.md](docs/deployment.md) — non-Docker hosting guide, proxy/SSL/Redis config, env vars, smoke checks
 
 ---
 
@@ -82,13 +90,16 @@ Generate a random 32+ character JWT secret:
 .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-Key variables (see `.env.example` for all 60+ options):
+Key variables (see `.env.example` for the full list):
 - `DATABASE_URL`: `postgresql+asyncpg://DB_USER:DB_PASSWORD@localhost:5432/tomato_live`
 - `REDIS_URL`: `redis://localhost:6379/0` *(tip: on Windows, use `127.0.0.1` if local Redis binds IPv4 only to avoid ~2s IPv6 fallback timeouts)*
 - `JWT_SECRET_KEY`: random string, minimum 32 characters
 - `PAYMENT_WEBHOOK_SECRET`: HMAC-SHA256 signing secret
 - `EVAL_ACTORS_ENABLED`: `false` by default (`true` enables `POST /api/eval/actors`)
 - `DISPATCH_WORKER_ENABLED`: `false` when running the standalone worker process
+- `RATE_LIMIT_ENABLED`: `true` by default (`RATE_LIMIT_FAIL_MODE=open`, `RATE_LIMIT_TRUSTED_PROXY_COUNT=0`)
+- `SURGE_DISPATCH_ENABLED`: `false` by default (Phase 10B surge-aware assignment)
+- `ROUTE_BATCHING_ENABLED`: `false` by default (Phase 10C 2-order route batching)
 - `SUPPORT_LLM_API_KEY`: optional (when unset, AI support uses `DeterministicMockLLMProvider` with `is_mock: true`)
 
 ### 3. Verify PostgreSQL and Redis
@@ -196,7 +207,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/support/ask `
 Ensure local PostgreSQL and Redis are running before executing integration tests:
 
 ```powershell
-# Full test suite (120 unit, API, concurrency, SSE, AI support & stress tests)
+# Full test suite (139 unit, API, concurrency, SSE, AI support, rate-limit, surge, batching & stress tests)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Reproducible 100-rider / 300-order / <=120s async dispatch workload with metrics output
@@ -207,16 +218,17 @@ Ensure local PostgreSQL and Redis are running before executing integration tests
 .\.venv\Scripts\alembic check
 ```
 
-### Measured Benchmark Results (Local Windows, PostgreSQL 17 + Redis 5.0.14.1)
+### Historical Benchmark Results (Pre-Commit Tree for `e54a0d4`, Local Windows PG 17 + Redis 5.0.14.1)
 
-- **100-rider / 300-order async dispatch workload** (`tests/test_eval_workload.py`, pooled engine `pool_size=15, max_overflow=20`, 2 concurrent workers):
-  - Provisioning (`401` actors + JWTs + Redis GEO): `0.58s`
-  - Setup (`300` orders + `300` webhooks + `300` `ACCEPTED` + `300` `READY`): `22.08s`
-  - Async dispatch + accept + pickup + delivery: **`38.65s`** *(budget: `120s`)*
-  - `assigned = 300`, `delivered = 300`, `pending_jobs = 0`, `failed_jobs = 0`, `expired_offers = 0`, `max_peak_per_rider = 2`, duplicates = `0`.
-- **Sample pooled endpoint latencies** (same workload run): `POST /api/orders` `16.85ms`, `POST /api/payments/webhook` `22.95ms`, `ACCEPTED` `21.02ms`, `READY` `30.73ms`, expired offer accept `409` `21.79ms`.
-- **Redis `GEORADIUS` lookup** (pooled, 25 sequential calls): `p50 = 2.04ms`, `p95 = 2.72ms`.
-- **Full regression suite:** `120 passed in 276.57s (0:04:36)`.
+The runs below executed against the identical working tree immediately before committing `e54a0d4` (not re-executed after committing):
+
+- **Full regression suite:** **`139 passed in 383.10s (0:06:23)`** (`0` failed, `0` skipped).
+- **100-rider / 300-order isolated workload — batching disabled (`ROUTE_BATCHING_ENABLED=false`):**
+  - `disp_s = 31.75s`, `wall_s = 56.73s`, `delivered = 300/300`, `failed_jobs = 0`, `dup_acc = 0`, `max_peak_rider = 2`, `routes = 0`, `errors = []`.
+- **100-rider / 300-order isolated workload — batching enabled (`ROUTE_BATCHING_ENABLED=true`):**
+  - `disp_s = 39.17s`, `wall_s = 59.81s`, `delivered = 300/300`, `failed_jobs = 0`, `dup_acc = 0`, `max_peak_rider = 2`, `routes = 236` (`solo = 172`, `batched = 64`, `batched_orders = 128`), `stops = 600`, `max_orders_per_route = 2`, `avg = 1.27`, `errors = []`.
+- **Dedicated 10-rider / 20-order batching workload (`ROUTE_BATCHING_ENABLED=true`):**
+  - `elapsed_s = 6.63s`, `accepted = 20`, `routes = 10`, `batched = 10`, `orders_in_batched = 20`, `stops = 40`, `completed = 10`, `avg = 2.00`, `orders_with_eta_events = 20`.
 
 ---
 
@@ -228,6 +240,7 @@ Ensure local PostgreSQL and Redis are running before executing integration tests
 - Webhooks verified over exact raw bytes with `hmac.compare_digest` **before** acquiring a DB session; secrets, raw bodies, and signatures are never logged.
 - Parameterized SQLAlchemy queries throughout (no string-interpolated SQL).
 - AI support enforces read-only tool allowlisting, SQL-level ownership predicates, `extra="forbid"`, tool-call caps, output secret redaction, and mutation-claim blocking.
+- Distributed Redis-backed rate limiting (`RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_FAIL_MODE=open`) protects sensitive and high-cost endpoints without blocking evaluator bursts; `RATE_LIMIT_TRUSTED_PROXY_COUNT` defaults to `0` so spoofed `X-Forwarded-For` headers are ignored unless explicitly enabled behind trusted reverse proxies.
 - `POST /api/eval/actors` is strictly opt-in via `EVAL_ACTORS_ENABLED=false` (default).
 
 ---
@@ -256,6 +269,7 @@ See [docs/deployment.md](docs/deployment.md) for non-Docker native Python deploy
 - Load-aware dispatch checks active/pending counts prior to insert; concurrent workers may briefly offer the same rider simultaneously (strictly enforced at acceptance by locks and DB uniqueness).
 - Redis rider location/metadata keys have no TTL/pruning (negligible for single-city active fleets).
 - AI support conversations live in Redis (`24h` TTL; lost on Redis eviction/restart); `OpenAICompatibleLLMProvider` is tested via `httpx.MockTransport` without a live external key.
-- No HTTP rate-limiting middleware (omitted to avoid blocking evaluator bursts).
-- `ruff` / `pip-audit` are not installed in the local `.venv`.
-- Single-host benchmark results do not replace sustained multi-host peak load testing at 50,000 orders/day.
+- Distributed rate limiting defaults to `RATE_LIMIT_FAIL_MODE=open` (prioritizes availability if Redis drops, leaving endpoints temporarily unthrottled); `GET /api/auth/me`, `GET /api/orders/{id}`, and `PUT /api/restaurants/{id}/location` do not currently attach rate-limit dependencies.
+- `SURGE_DISPATCH_ENABLED` and `ROUTE_BATCHING_ENABLED` default to `false`; enable explicitly after validating thresholds for your fleet.
+- `requirements.txt` uses version ranges without a pinned lockfile; `ruff` / `pip-audit` are not installed in the local `.venv`.
+- Single-host historical benchmark results do not replace sustained multi-host peak load testing at 50,000 orders/day.

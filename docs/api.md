@@ -26,24 +26,55 @@ All errors share one JSON envelope with `X-Request-ID`:
 
 | Method | Path | Auth | Status Codes |
 | --- | --- | --- | --- |
-| `POST` | `/api/auth/register` | Public | `201`, `403`, `409`, `422` |
-| `POST` | `/api/auth/login` | Public | `200`, `401`, `422` |
+| `POST` | `/api/auth/register` | Public | `201`, `403`, `409`, `422`, `429` |
+| `POST` | `/api/auth/login` | Public | `200`, `401`, `422`, `429` |
 | `GET` | `/api/auth/me` | JWT (any role) | `200`, `401` |
-| `POST` | `/api/eval/actors` | Flag `EVAL_ACTORS_ENABLED` | `200`, `404`, `422`, `503` |
-| `POST` | `/api/orders` | JWT (`CUSTOMER`) + `Idempotency-Key` | `200`, `201`, `400`, `401`, `403`, `404`, `409`, `422` |
+| `POST` | `/api/eval/actors` | Flag `EVAL_ACTORS_ENABLED` | `200`, `404`, `422`, `429`, `503` |
+| `POST` | `/api/orders` | JWT (`CUSTOMER`) + `Idempotency-Key` | `200`, `201`, `400`, `401`, `403`, `404`, `409`, `422`, `429` |
 | `GET` | `/api/orders/{id}` | JWT (owner / restaurant / assigned rider / `ADMIN`) | `200`, `401`, `403`, `404`, `422` |
-| `POST` | `/api/orders/{id}/status` | JWT (role + ownership + assignment) | `200`, `401`, `403`, `404`, `409`, `422` |
-| `GET` | `/api/orders/{id}/track` | JWT (owning `CUSTOMER` / `ADMIN`) | `200` (SSE), `401`, `403`, `404`, `422`, `503` |
-| `POST` | `/api/payments/webhook` | HMAC `X-Signature` | `200`, `400`, `401`, `404`, `409`, `413`, `422`, `503` |
+| `POST` | `/api/orders/{id}/status` | JWT (role + ownership + assignment) | `200`, `401`, `403`, `404`, `409`, `422`, `429` |
+| `GET` | `/api/orders/{id}/track` | JWT (owning `CUSTOMER` / `ADMIN`) | `200` (SSE), `401`, `403`, `404`, `422`, `429`, `503` |
+| `POST` | `/api/payments/webhook` | HMAC `X-Signature` | `200`, `400`, `401`, `404`, `409`, `413`, `422`, `429`, `503` |
 | `PUT` | `/api/restaurants/{id}/location` | JWT (owning `RESTAURANT` / `ADMIN`) | `200`, `401`, `403`, `404`, `422` |
-| `POST` | `/api/riders/{id}/location` | JWT (owning `RIDER` / `ADMIN`) | `200`, `401`, `403`, `404`, `422`, `503` |
-| `GET` | `/api/riders/{id}/offers` | JWT (owning `RIDER` / `ADMIN`) | `200`, `401`, `403`, `422` |
-| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | JWT (owning `RIDER`) | `200`, `401`, `403`, `404`, `409`, `422` |
-| `POST` | `/api/support/ask` | JWT (`CUSTOMER` / `ADMIN`) | `200`, `400`, `401`, `403`, `404`, `422`, `503` |
-| `POST` | `/api/support/chat` | JWT (`CUSTOMER` / `ADMIN`) *(legacy alias)* | `200`, `400`, `401`, `403`, `404`, `422`, `503` |
+| `POST` | `/api/riders/{id}/location` | JWT (owning `RIDER` / `ADMIN`) | `200`, `401`, `403`, `404`, `422`, `429`, `503` |
+| `GET` | `/api/riders/{id}/offers` | JWT (owning `RIDER` / `ADMIN`) | `200`, `401`, `403`, `422`, `429` |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | JWT (owning `RIDER`) | `200`, `401`, `403`, `404`, `409`, `422`, `429` |
+| `POST` | `/api/support/ask` | JWT (`CUSTOMER` / `ADMIN`) | `200`, `400`, `401`, `403`, `404`, `422`, `429`, `503` |
+| `POST` | `/api/support/chat` | JWT (`CUSTOMER` / `ADMIN`) *(legacy alias)* | `200`, `400`, `401`, `403`, `404`, `422`, `429`, `503` |
 | `GET` | `/health` | Public | `200` |
 | `GET` | `/api/v1/health/live` | Public | `200` |
 | `GET` | `/api/v1/health/ready` | Public | `200`, `503` |
+
+## Distributed Rate Limiting (`HTTP 429`)
+
+Enabled by default (`RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_FAIL_MODE=open`, `RATE_LIMIT_TRUSTED_PROXY_COUNT=0`) via an atomic Redis 5.0+ Lua token bucket (`app/core/rate_limiter.py`).
+
+- **Error response (`429 Too Many Requests`):** uses the standard `ErrorResponse` envelope with `error.code = "RATE_LIMITED"` and `message = "Rate limit exceeded. Retry after <n> seconds."`.
+- **Fail-closed error (`503`):** when `RATE_LIMIT_FAIL_MODE=closed` and Redis is unavailable/unconfigured, returns `error.code = "RATE_LIMITER_UNAVAILABLE"`.
+- **Response headers** (emitted when Redis evaluated the request; omitted when disabled or degraded under `fail_mode=open`):
+  - `X-RateLimit-Limit` — bucket burst capacity
+  - `X-RateLimit-Remaining` — remaining whole tokens after this request
+  - `X-RateLimit-Reset` — Unix epoch seconds when the bucket refills completely
+  - `Retry-After` — integer seconds (`>= 1`, included on `429` responses only)
+- **Key isolation:** subjects are SHA-256-hashed (`24` hex chars) under `{prefix}:rl:{policy}:{digest}`. Authenticated limits run *after* JWT/role/self-ownership checks and key on `user:{id}`. Unauthenticated IP limits ignore `X-Forwarded-For` unless `RATE_LIMIT_TRUSTED_PROXY_COUNT > 0`.
+
+| Endpoint | Policy | Subject | Default RPM | Default Burst |
+| --- | --- | --- | --- | --- |
+| `POST /api/auth/register` | `auth_register` | `ip:<client_ip>` | `30` | `15` |
+| `POST /api/auth/login` | `auth_login_ip` | `ip:<client_ip>` | `60` | `20` |
+| `POST /api/auth/login` | `auth_login_email` | `email:<normalized>` | `10` | `5` |
+| `POST /api/eval/actors` | `eval_actors` | `ip:<client_ip>` | `15` | `10` |
+| `POST /api/orders` | `orders_create` | `user:<id>` | `60` | `30` |
+| `POST /api/orders/{id}/status` | `orders_status` | `user:<id>` | `1800` | `400` |
+| `GET /api/orders/{id}/track` | `order_track` | `user:<id>` | `30` | `15` |
+| `POST /api/payments/webhook` *(valid HMAC)* | `payment_webhook` | `ip:<client_ip>` | `1800` | `400` |
+| `POST /api/payments/webhook` *(bad/missing/dup sig)* | `payment_webhook_invalid` | `ip:<client_ip>` | `60` | `20` |
+| `POST /api/riders/{id}/location` | `rider_location` | `user:<id>` | `60` | `30` |
+| `GET /api/riders/{id}/offers` | `rider_offers_list` | `user:<id>` | `180` | `60` |
+| `POST /api/riders/{id}/offers/{offerId}/accept` | `rider_offer_accept` | `user:<id>` | `120` | `30` |
+| `POST /api/support/ask`, `/api/support/chat` | `support` | `user:<id>` | `30` | `10` |
+
+`GET /api/auth/me`, `GET /api/orders/{id}`, `PUT /api/restaurants/{id}/location`, and health endpoints do not currently enforce a rate-limit dependency. On `POST /api/auth/login`, headers reflect the `auth_login_email` evaluation (the `auth_login_ip` check runs first). On `POST /api/payments/webhook`, valid-signature and invalid-signature traffic use isolated buckets, and signature verification runs before acquiring a DB session.
 
 ---
 
@@ -143,13 +174,14 @@ No body required. Response (`200`):
   "assigned_at": "2026-12-24T12:00:00Z"
 }
 ```
-Returns `409` for `OFFER_EXPIRED`, non-pending offer, `RIDER_UNAVAILABLE`, `RIDER_AT_CAPACITY`, `ORDER_ALREADY_ASSIGNED`, or `ORDER_NOT_ELIGIBLE`.
+Returns `409` for `OFFER_EXPIRED`, non-pending offer, `RIDER_UNAVAILABLE`, `RIDER_AT_CAPACITY`, `ORDER_ALREADY_ASSIGNED`, `ORDER_NOT_ELIGIBLE`, or `BATCH_INCOMPATIBLE` (when `ROUTE_BATCHING_ENABLED=true` and route revalidation fails under locks).
 
 ### `GET /api/orders/{id}/track` (SSE)
 - Content-Type: `text/event-stream`.
 - Supports `Last-Event-ID: <ms>-<seq>` replay from bounded Redis Streams (resyncs with fresh `snapshot` if cursor was trimmed/expired).
 - Event names: `snapshot`, `order.status_updated`, `rider.assigned`, `rider.location_updated`, `rider.location_stale`, `order.completed`, `order.cancelled`, `heartbeat`.
-- `eta_basis` is always `"haversine_straight_line"` (straight-line distance estimate, not road routing). Returns `404` for nonexistent or non-owned customer orders; `403` for `RIDER`/`RESTAURANT`.
+- `TrackingEventPayload` includes optional `stops_ahead: int | null` (populated when active `route_stops` exist and the rider location is fresh; cleared to `null` on stale/terminal events). Sibling order IDs, addresses, coordinates, and route IDs are never included.
+- `eta_basis` is always `"haversine_straight_line"` (straight-line distance estimate, not road routing). Returns `404` for nonexistent or non-owned customer orders; `403` for `RIDER`/`RESTAURANT`. Rate-limit headers (`X-RateLimit-*`) are attached to the streaming response headers when evaluated.
 
 ### `POST /api/support/ask` *(legacy alias: `POST /api/support/chat`)*
 Request (`extra="forbid"`, never accepts `customer_id`):
